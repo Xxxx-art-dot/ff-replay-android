@@ -73,17 +73,102 @@ export function sampleTerrainSceneY(
   return Math.max(0.02, sy + TERRAIN_Y_OFFSET)
 }
 
+/**
+ * Builds a seamless 256x256 tileable procedural ground micro-detail texture
+ * (fine grass blades, pebbles, soil & asphalt grain centered near 0.5)
+ * so close-up Spectate ground views stay crisp instead of blurry.
+ */
+function createGroundMicroDetailTexture(): THREE.CanvasTexture {
+  const size = 256
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+
+  if (ctx) {
+    const img = ctx.createImageData(size, size)
+    const data = img.data
+
+    // Deterministic periodic multi-octave noise (seamless wrap at size=256)
+    const hash = (x: number, y: number, seed: number) => {
+      const ix = ((x % size) + size) % size
+      const iy = ((y % size) + size) % size
+      let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041)
+      n = Math.imul(n ^ (n >>> 13), 1274126177)
+      return ((n ^ (n >>> 16)) >>> 0) / 4294967295
+    }
+
+    const smoothNoise = (x: number, y: number, period: number, seed: number) => {
+      const gx = (x / size) * period
+      const gy = (y / size) * period
+      const x0 = Math.floor(gx)
+      const y0 = Math.floor(gy)
+      const fx = gx - x0
+      const fy = gy - y0
+      const ux = fx * fx * (3 - 2 * fx)
+      const uy = fy * fy * (3 - 2 * fy)
+
+      const wx0 = ((x0 % period) + period) % period
+      const wy0 = ((y0 % period) + period) % period
+      const wx1 = (wx0 + 1) % period
+      const wy1 = (wy0 + 1) % period
+
+      const a = hash(wx0, wy0, seed)
+      const b = hash(wx1, wy0, seed)
+      const c = hash(wx0, wy1, seed)
+      const d = hash(wx1, wy1, seed)
+      return (a + (b - a) * ux) * (1 - uy) + (c + (d - c) * ux) * uy
+    }
+
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        // Medium organic clump + fine turf/asphalt grit + crisp micro speckle
+        const nMacro = smoothNoise(x, y, 8, 11)
+        const nMed = smoothNoise(x, y, 24, 29)
+        const nFine = smoothNoise(x, y, 64, 53)
+        const grit = hash(x, y, 97)
+
+        // Centered around 0.5 with subtle warm/cool micro tint variation
+        const v = nMacro * 0.25 + nMed * 0.32 + nFine * 0.26 + grit * 0.17
+        const luma = Math.max(0, Math.min(255, Math.round(128 + (v - 0.5) * 145)))
+        const gShift = Math.max(0, Math.min(255, Math.round(luma + (nFine - 0.5) * 18)))
+        const bShift = Math.max(0, Math.min(255, Math.round(luma - (nMacro - 0.5) * 14)))
+
+        const p = (y * size + x) * 4
+        data[p] = luma
+        data[p + 1] = gShift
+        data[p + 2] = bShift
+        data[p + 3] = 255
+      }
+    }
+    ctx.putImageData(img, 0, 0)
+  }
+
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.NoColorSpace
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.minFilter = THREE.LinearMipmapLinearFilter
+  tex.magFilter = THREE.LinearFilter
+  tex.anisotropy = 4
+  tex.needsUpdate = true
+  return tex
+}
+
 const VERTEX_SHADER = /* glsl */ `
   attribute vec3 aWorldPos;
   varying vec3 vWorldPos;
   varying vec3 vNormalDir;
   varying vec2 vUv;
+  varying float vFogDepth;
 
   void main() {
     vWorldPos = aWorldPos;
     vNormalDir = normalize(normal);
     vUv = uv;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vFogDepth = -mvPos.z;
+    gl_Position = projectionMatrix * mvPos;
   }
 `
 
@@ -92,42 +177,60 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform float uMaxY;
   uniform float uShowContours;
   uniform sampler2D uMapTex;
+  uniform sampler2D uDetailTex;
   uniform float uHasMap;
   uniform float uMapOpacity;
   uniform vec4 uMapBounds; // (minX, maxX, minZ, maxZ)
   uniform float uMapRotRad;
+  uniform vec3 uFogColor;
+  uniform float uFogNear;
+  uniform float uFogFar;
 
   varying vec3 vWorldPos;
   varying vec3 vNormalDir;
   varying vec2 vUv;
+  varying float vFogDepth;
 
   void main() {
     float spanY = max(1.0, uMaxY - uMinY);
     float hNorm = clamp((vWorldPos.y - uMinY) / spanY, 0.0, 1.0);
 
-    // Dark tactical topographic elevation ramp:
-    // valleys #09111d -> slopes #102433 -> ridges #1a394c -> subtle amber crest
-    vec3 colValley = vec3(0.035, 0.067, 0.114);
-    vec3 colSlope  = vec3(0.063, 0.141, 0.200);
-    vec3 colRidge  = vec3(0.102, 0.224, 0.298);
-    vec3 colCrest  = vec3(0.285, 0.235, 0.165);
+    // Sunlit Mediterranean Solara terrain fallback biome (linear space)
+    vec3 colSand   = vec3(0.42, 0.38, 0.25);
+    vec3 colGrass  = vec3(0.18, 0.30, 0.11);
+    vec3 colHill   = vec3(0.28, 0.27, 0.18);
+    vec3 colRidge  = vec3(0.42, 0.39, 0.32);
 
-    vec3 baseCol = mix(colValley, colSlope, smoothstep(0.0, 0.48, hNorm));
-    baseCol = mix(baseCol, colRidge, smoothstep(0.42, 0.86, hNorm));
-    baseCol = mix(baseCol, colCrest, smoothstep(0.82, 1.0, hNorm) * 0.42);
+    vec3 baseCol = mix(colSand, colGrass, smoothstep(0.02, 0.18, hNorm));
+    baseCol = mix(baseCol, colHill, smoothstep(0.45, 0.78, hNorm));
+    baseCol = mix(baseCol, colRidge, smoothstep(0.76, 1.0, hNorm));
 
-    // Lightweight Lambert + hemisphere hillshade (no shadow map overhead)
+    // Realistic sunlit daylight shading (warm sun + sky/ground hemisphere bounce)
     vec3 n = normalize(vNormalDir);
-    vec3 sunDir = normalize(vec3(0.48, 0.78, 0.39));
+    vec3 sunDir = normalize(vec3(0.48, 0.72, 0.42));
     float ndl = max(dot(n, sunDir), 0.0);
     float slope = 1.0 - clamp(n.y, 0.0, 1.0);
-    float shade = 0.72 + ndl * 0.44 + n.y * 0.1;
-    vec3 col = baseCol * shade;
 
-    // Subtle ridge catchlight on steeper slopes
-    col += vec3(0.05, 0.13, 0.18) * slope * 0.55;
+    vec3 sunLight = vec3(1.04, 0.99, 0.90) * ndl * 0.62;
+    vec3 hemiLight = mix(vec3(0.32, 0.29, 0.24), vec3(0.54, 0.68, 0.84), n.y * 0.5 + 0.5) * 0.78;
+    vec3 lightTerm = hemiLight + sunLight;
 
-    // Optional draped 2D map overlay texture with live bounds & rotation
+    // Subtle rock exposure on steep cliffs
+    baseCol = mix(baseCol, vec3(0.34, 0.32, 0.28), smoothstep(0.22, 0.62, slope) * 0.65);
+    vec3 col = baseCol * lightTerm;
+
+    // Sample dual-frequency seamless procedural micro-detail grain (grass/asphalt crispness up close)
+    vec3 detClose = texture2D(uDetailTex, vWorldPos.xz * 0.19).rgb;
+    vec3 detFine  = texture2D(uDetailTex, vWorldPos.xz * 0.78).rgb;
+    // Fade fine grain smoothly past 45 scene units so overview has zero shimmer
+    float closeFade = 1.0 - smoothstep(16.0, 58.0, vFogDepth);
+    float medFade   = 1.0 - smoothstep(45.0, 145.0, vFogDepth);
+    vec3 microGrain = mix(vec3(0.5), detClose, 0.68 * medFade);
+    microGrain = mix(microGrain, detFine, 0.46 * closeFade);
+    // Centered contrast multiplier (~0.76..1.24 up close, 1.0 far away)
+    vec3 detailFactor = vec3(1.0) + (microGrain - vec3(0.5)) * (0.48 * medFade + 0.36 * closeFade);
+
+    // Draped high-res Solara map texture (solarus.png) with subtle sharpening + micro-detail
     if (uHasMap > 0.5 && uMapOpacity > 0.001) {
       float mMinX = uMapBounds.x;
       float mMaxX = uMapBounds.y;
@@ -149,15 +252,35 @@ const FRAGMENT_SHADER = /* glsl */ `
       float inside = inX * inY;
 
       if (inside > 0.001) {
-        vec4 texCol = texture2D(uMapTex, clamp(mapUv, 0.0, 1.0));
-        // Apply light hillshade tint so 3D topography stays readable through the map
-        vec3 litMap = texCol.rgb * (0.78 + ndl * 0.34);
+        vec2 clampedUv = clamp(mapUv, 0.0, 1.0);
+        vec4 texCol = texture2D(uMapTex, clampedUv);
+
+        // Lightweight 4-tap unsharp mask on solarus.png so road edges & grass lines pop in Spectate
+        vec2 texel = vec2(1.0 / 1536.0);
+        vec3 blur = (
+          texture2D(uMapTex, clampedUv + vec2(texel.x, 0.0)).rgb +
+          texture2D(uMapTex, clampedUv - vec2(texel.x, 0.0)).rgb +
+          texture2D(uMapTex, clampedUv + vec2(0.0, texel.y)).rgb +
+          texture2D(uMapTex, clampedUv - vec2(0.0, texel.y)).rgb
+        ) * 0.25;
+        vec3 sharpMap = max(vec3(0.0), texCol.rgb + (texCol.rgb - blur) * 0.42);
+
+        // Subtle sunny vibrancy lift (crisp daylight saturation)
+        float luma = dot(sharpMap, vec3(0.2126, 0.7152, 0.0722));
+        sharpMap = mix(vec3(luma), sharpMap, 1.14);
+
+        // Combine daylight hillshade + close-up grass/asphalt micro-detail
+        vec3 litMap = sharpMap * (0.76 + ndl * 0.40) * detailFactor;
         float blend = clamp(uMapOpacity * texCol.a * inside, 0.0, 1.0);
-        col = mix(col, litMap, blend);
+        col = mix(col * detailFactor, litMap, blend);
+      } else {
+        col *= detailFactor;
       }
+    } else {
+      col *= detailFactor;
     }
 
-    // Crisp anti-aliased elevation contour lines (~8m minor, ~32m major)
+    // Crisp anti-aliased elevation contour lines (enabled in Tactical Map view)
     if (uShowContours > 0.5) {
       float minorStep = 8.0;
       float majorStep = 32.0;
@@ -172,24 +295,28 @@ const FRAGMENT_SHADER = /* glsl */ `
       float distMaj = abs(fract(hMaj - 0.5) - 0.5) / fwMaj;
       float lineMaj = (1.0 - smoothstep(0.45, 1.55, distMaj));
 
-      // Fade contours gently where pixel derivative becomes very dense at far distance
       float fadeMin = 1.0 - smoothstep(0.18, 0.45, fwMin);
       float fadeMaj = 1.0 - smoothstep(0.22, 0.52, fwMaj);
 
-      vec3 minorCol = vec3(0.22, 0.52, 0.66);
-      vec3 majorCol = mix(vec3(0.38, 0.78, 0.92), vec3(0.95, 0.72, 0.36), smoothstep(0.75, 1.0, hNorm) * 0.5);
+      vec3 minorCol = vec3(0.18, 0.28, 0.34);
+      vec3 majorCol = vec3(0.08, 0.16, 0.22);
 
-      float mapAtten = (uHasMap > 0.5) ? (1.0 - uMapOpacity * 0.45) : 1.0;
-      col = mix(col, minorCol, lineMin * fadeMin * 0.34 * mapAtten);
-      col = mix(col, majorCol, lineMaj * fadeMaj * 0.68 * mapAtten);
+      col = mix(col, minorCol, lineMin * fadeMin * 0.22);
+      col = mix(col, majorCol, lineMaj * fadeMaj * 0.42);
     }
 
-    // Subtle soft edge fade so the terrain blends into the dark tactical grid plane
-    float edgeX = smoothstep(0.0, 0.045, vUv.x) * (1.0 - smoothstep(0.955, 1.0, vUv.x));
-    float edgeY = smoothstep(0.0, 0.045, vUv.y) * (1.0 - smoothstep(0.955, 1.0, vUv.y));
-    float alpha = mix(0.0, 0.96, edgeX * edgeY);
+    // Soft horizon daylight fog matching ReplayScene3D (#cfe6f7)
+    float fogFactor = smoothstep(uFogNear, uFogFar, vFogDepth);
+    col = mix(col, uFogColor, fogFactor);
+
+    // Smooth island edge fade into bright coastal haze
+    float edgeX = smoothstep(0.0, 0.035, vUv.x) * (1.0 - smoothstep(0.965, 1.0, vUv.x));
+    float edgeY = smoothstep(0.0, 0.035, vUv.y) * (1.0 - smoothstep(0.965, 1.0, vUv.y));
+    float alpha = mix(0.0, 1.0, edgeX * edgeY);
 
     gl_FragColor = vec4(col, alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `
 
@@ -283,6 +410,10 @@ export function TerrainMesh({ terrain, bounds, mapConfig, showContours }: Terrai
 
   useEffect(() => () => fallbackTex.dispose(), [fallbackTex])
 
+  // Seamless tiled procedural micro-detail texture for crisp close-up grass/asphalt ground
+  const detailTex = useMemo(() => createGroundMicroDetailTexture(), [])
+  useEffect(() => () => detailTex.dispose(), [detailTex])
+
   // Load optional 2D map overlay texture safely; fall back cleanly on 404/error
   useEffect(() => {
     if (!mapEnabled || !mapUrl) return
@@ -304,7 +435,7 @@ export function TerrainMesh({ terrain, bounds, mapConfig, showContours }: Terrai
         tex.wrapT = THREE.ClampToEdgeWrapping
         tex.minFilter = THREE.LinearMipmapLinearFilter
         tex.magFilter = THREE.LinearFilter
-        tex.anisotropy = 4
+        tex.anisotropy = 8
         tex.needsUpdate = true
         if (texRef.current && texRef.current !== tex) {
           texRef.current.dispose()
@@ -342,6 +473,7 @@ export function TerrainMesh({ terrain, bounds, mapConfig, showContours }: Terrai
   }, [])
 
   const material = useMemo(() => {
+    const fogColorLinear = new THREE.Color('#cfe6f7')
     return new THREE.ShaderMaterial({
       vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER,
@@ -353,16 +485,20 @@ export function TerrainMesh({ terrain, bounds, mapConfig, showContours }: Terrai
         uMaxY: { value: terrain.maxY },
         uShowContours: { value: showContours ? 1 : 0 },
         uMapTex: { value: fallbackTex },
+        uDetailTex: { value: detailTex },
         uHasMap: { value: 0 },
         uMapOpacity: { value: 0 },
         uMapBounds: {
           value: new THREE.Vector4(terrain.minX, terrain.maxX, terrain.minZ, terrain.maxZ),
         },
         uMapRotRad: { value: 0 },
+        uFogColor: { value: fogColorLinear },
+        uFogNear: { value: 165.0 },
+        uFogFar: { value: 430.0 },
       },
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fallbackTex])
+  }, [fallbackTex, detailTex])
 
   useEffect(() => () => material.dispose(), [material])
 

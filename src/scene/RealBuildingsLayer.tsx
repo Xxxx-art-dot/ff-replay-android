@@ -15,9 +15,10 @@ export interface RealBuildingsLayerProps {
 const TERRAIN_Y_OFFSET = -0.08
 
 interface BucketStyle {
-  color: string
-  emissive: string
-  emissiveIntensity: number
+  /** Sunlit architectural fallback color when GLB mesh has no embedded diffuse texture */
+  daylightColor: string
+  roughness: number
+  metalness: number
   opacityMult: number
   edgeColor: string | null
   edgeOpacityMult: number
@@ -26,38 +27,56 @@ interface BucketStyle {
 
 const BUCKET_STYLES: Record<string, BucketStyle> = {
   buildings: {
-    color: '#1e4e6e',
-    emissive: '#0ea5e9',
-    emissiveIntensity: 0.15,
+    daylightColor: '#dfd8ca', // Warm sunlit Solara Mediterranean stucco/concrete
+    roughness: 0.85,
+    metalness: 0.05,
     opacityMult: 1.0,
-    edgeColor: '#38bdf8',
-    edgeOpacityMult: 0.72,
+    edgeColor: '#0369a1',
+    edgeOpacityMult: 0.78,
     creaseAngle: 34,
   },
   roofs: {
-    color: '#2b6cb0',
-    emissive: '#38bdf8',
-    emissiveIntensity: 0.22,
-    opacityMult: 1.08,
-    edgeColor: '#bae6fd',
-    edgeOpacityMult: 0.9,
+    daylightColor: '#b56c50', // Sun-baked Solara terracotta / roof tile
+    roughness: 0.82,
+    metalness: 0.06,
+    opacityMult: 1.05,
+    edgeColor: '#0284c7',
+    edgeOpacityMult: 0.88,
     creaseAngle: 30,
   },
   bridges: {
-    color: '#0f766e',
-    emissive: '#2dd4bf',
-    emissiveIntensity: 0.24,
-    opacityMult: 1.05,
-    edgeColor: '#5eead4',
-    edgeOpacityMult: 0.82,
+    daylightColor: '#b7bec6', // Light concrete & brushed steel walkway
+    roughness: 0.74,
+    metalness: 0.16,
+    opacityMult: 1.0,
+    edgeColor: '#0f766e',
+    edgeOpacityMult: 0.84,
     creaseAngle: 32,
   },
+  rocks: {
+    daylightColor: '#8d8578', // Warm weathered Solara limestone rock
+    roughness: 0.92,
+    metalness: 0.02,
+    opacityMult: 0.95,
+    edgeColor: null,
+    edgeOpacityMult: 0.0,
+    creaseAngle: 45,
+  },
+  foliage: {
+    daylightColor: '#4c7c38', // Lush sunlit Mediterranean greenery
+    roughness: 0.9,
+    metalness: 0.0,
+    opacityMult: 0.9,
+    edgeColor: null,
+    edgeOpacityMult: 0.0,
+    creaseAngle: 50,
+  },
   props: {
-    color: '#334155',
-    emissive: '#38bdf8',
-    emissiveIntensity: 0.08,
-    opacityMult: 0.75,
-    edgeColor: '#64748b',
+    daylightColor: '#848b7e', // Matte tactical crate / wall / cover prop
+    roughness: 0.86,
+    metalness: 0.08,
+    opacityMult: 0.8,
+    edgeColor: '#475569',
     edgeOpacityMult: 0.45,
     creaseAngle: 44,
   },
@@ -67,13 +86,26 @@ function getBucketKey(name: string): string {
   const low = name.toLowerCase()
   if (low.includes('roof')) return 'roofs'
   if (low.includes('bridge')) return 'bridges'
+  if (low.includes('foliage') || low.includes('tree') || low.includes('leaf') || low.includes('bush')) {
+    return 'foliage'
+  }
+  if (low.includes('rock') || low.includes('cliff') || low.includes('stone')) return 'rocks'
   if (low.includes('prop')) return 'props'
   return 'buildings'
 }
 
+interface MeshEntry {
+  key: string
+  mesh: THREE.Mesh
+  mat: THREE.MeshStandardMaterial
+  isTextured: boolean
+  isAlphaCutout: boolean
+  baseAlphaTest: number
+}
+
 interface LoadedBucketResources {
   root: THREE.Group
-  meshEntries: { key: string; mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial }[]
+  meshEntries: MeshEntry[]
   edgeEntries: { key: string; lines: THREE.LineSegments; mat: THREE.LineBasicMaterial }[]
   propObjects: THREE.Object3D[]
   disposables: { dispose: () => void }[]
@@ -84,13 +116,14 @@ function applyBuildingMode(
   mode: BuildingMode,
   showProps: boolean,
 ): void {
-  for (const { key, mesh, mat } of loaded.meshEntries) {
+  for (const { key, mesh, mat, isAlphaCutout, baseAlphaTest } of loaded.meshEntries) {
     const style = BUCKET_STYLES[key] ?? BUCKET_STYLES.buildings
     const isProp = key === 'props'
     if (isProp && !showProps) {
       mesh.visible = false
       continue
     }
+
     if (mode === 'wireframe') {
       mesh.visible = false
     } else if (mode === 'solid') {
@@ -98,13 +131,15 @@ function applyBuildingMode(
       mat.transparent = false
       mat.opacity = 1.0
       mat.depthWrite = true
+      mat.alphaTest = isAlphaCutout ? baseAlphaTest : 0
       mat.needsUpdate = true
     } else {
-      // Tactical X-Ray 45%
+      // Tactical 45% X-Ray: keep foliage/rocks readable, make walls/roofs semi-transparent for indoor fights
       mesh.visible = true
       mat.transparent = true
-      mat.opacity = Math.min(0.85, 0.45 * style.opacityMult)
+      mat.opacity = Math.min(0.75, 0.44 * style.opacityMult)
       mat.depthWrite = false
+      mat.alphaTest = isAlphaCutout ? baseAlphaTest : 0
       mat.needsUpdate = true
     }
   }
@@ -116,21 +151,25 @@ function applyBuildingMode(
       lines.visible = false
       continue
     }
-    lines.visible = true
-    if (mode === 'wireframe') {
-      mat.opacity = Math.min(0.96, 0.92 * style.edgeOpacityMult + 0.15)
-    } else if (mode === 'solid') {
-      mat.opacity = Math.min(0.88, 0.72 * style.edgeOpacityMult)
+    if (mode === 'solid') {
+      // Real Free Fire daylight look: zero wireframe overlay lines in Solid mode
+      lines.visible = false
+    } else if (mode === 'wireframe') {
+      lines.visible = true
+      mat.opacity = Math.min(0.95, 0.88 * style.edgeOpacityMult + 0.14)
+      mat.needsUpdate = true
     } else {
-      mat.opacity = Math.min(0.9, 0.68 * style.edgeOpacityMult)
+      // Subtle architectural outline in 45% X-Ray mode for indoor clarity
+      lines.visible = true
+      mat.opacity = Math.min(0.55, 0.45 * style.edgeOpacityMult)
+      mat.needsUpdate = true
     }
-    mat.needsUpdate = true
   }
 }
 
 /**
- * Renders real Free Fire Solara low-poly buildings, roofs, bridges, towers, and cover props
- * from `./maps/solara_real_buildings.glb` with 1-tap Solid / 45% X-Ray / Wireframe switching.
+ * Renders real Free Fire Solara buildings, roofs, bridges, rocks, trees, and cover props
+ * from `./maps/solara_real_buildings.glb` with 1-tap Solid (real textures) / 45% X-Ray / Wireframe switching.
  */
 export function RealBuildingsLayer({
   url,
@@ -167,7 +206,7 @@ export function RealBuildingsLayer({
 
         const root = new THREE.Group()
         root.name = 'solara-real-buildings-meshes'
-        const meshEntries: { key: string; mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial }[] = []
+        const meshEntries: MeshEntry[] = []
         const edgeEntries: { key: string; lines: THREE.LineSegments; mat: THREE.LineBasicMaterial }[] = []
         const propObjects: THREE.Object3D[] = []
         const disposables: { dispose: () => void }[] = []
@@ -182,48 +221,92 @@ export function RealBuildingsLayer({
         for (const src of meshes) {
           const geom = src.geometry
           if (!geom) continue
-          const bucketKey = getBucketKey(src.name || src.parent?.name || 'buildings')
+          const srcMatRaw = Array.isArray(src.material) ? src.material[0] : src.material
+          const srcStd = srcMatRaw as THREE.MeshStandardMaterial | undefined
+          const bucketKey = getBucketKey(src.name || srcStd?.name || src.parent?.name || 'buildings')
           const style = BUCKET_STYLES[bucketKey] ?? BUCKET_STYLES.buildings
 
           if (!geom.attributes.normal) {
             geom.computeVertexNormals()
           }
 
-          if (Array.isArray(src.material)) src.material.forEach((mt) => mt.dispose())
-          else src.material?.dispose?.()
+          const embeddedMap = srcStd?.map ?? null
+          const isTextured = Boolean(embeddedMap)
+          let mat: THREE.MeshStandardMaterial
+          let isAlphaCutout = false
+          let baseAlphaTest = 0
 
-          const mat = new THREE.MeshStandardMaterial({
-            color: style.color,
-            emissive: style.emissive,
-            emissiveIntensity: style.emissiveIntensity,
-            roughness: 0.45,
-            metalness: 0.16,
-            flatShading: true,
-            transparent: true,
-            opacity: 0.45,
-            depthWrite: false,
-            side: THREE.DoubleSide,
-          })
+          if (isTextured && embeddedMap) {
+            // GLB V2 real Unity PBR diffuse texture + color tint
+            embeddedMap.colorSpace = THREE.SRGBColorSpace
+            embeddedMap.anisotropy = 4
+            embeddedMap.needsUpdate = true
+            disposables.push(embeddedMap)
+
+            isAlphaCutout = (srcStd?.alphaTest ?? 0) > 0.01 || bucketKey === 'foliage'
+            baseAlphaTest = isAlphaCutout ? Math.max(0.42, srcStd?.alphaTest ?? 0.45) : 0
+
+            const tint = srcStd?.color ? srcStd.color.clone() : new THREE.Color('#ffffff')
+            mat = new THREE.MeshStandardMaterial({
+              map: embeddedMap,
+              color: tint,
+              roughness: style.roughness,
+              metalness: style.metalness,
+              flatShading: false,
+              alphaTest: baseAlphaTest,
+              transparent: false,
+              opacity: 1.0,
+              depthWrite: true,
+              side: THREE.DoubleSide,
+            })
+
+            if (Array.isArray(src.material)) src.material.forEach((mt) => mt.dispose())
+            else src.material?.dispose?.()
+          } else {
+            // Untextured V1 GLB fallback: clean sunlit Mediterranean Solara daylight materials
+            if (Array.isArray(src.material)) src.material.forEach((mt) => mt.dispose())
+            else src.material?.dispose?.()
+
+            mat = new THREE.MeshStandardMaterial({
+              color: style.daylightColor,
+              roughness: style.roughness,
+              metalness: style.metalness,
+              flatShading: true,
+              transparent: false,
+              opacity: 1.0,
+              depthWrite: true,
+              side: THREE.DoubleSide,
+            })
+          }
+
           disposables.push(geom, mat)
 
           const mesh = new THREE.Mesh(geom, mat)
-          mesh.name = `real-${bucketKey}`
+          mesh.name = src.name || `real-${bucketKey}`
           mesh.castShadow = false
           mesh.receiveShadow = false
           mesh.renderOrder = bucketKey === 'roofs' ? 3 : bucketKey === 'bridges' ? 2 : 1
           root.add(mesh)
-          meshEntries.push({ key: bucketKey, mesh, mat })
+          meshEntries.push({
+            key: bucketKey,
+            mesh,
+            mat,
+            isTextured,
+            isAlphaCutout,
+            baseAlphaTest,
+          })
 
           if (bucketKey === 'props') {
             propObjects.push(mesh)
           }
 
-          if (style.edgeColor) {
+          // Generate crisp tactical edges for X-Ray & Wireframe modes (skip foliage/rocks for mobile speed)
+          if (style.edgeColor && bucketKey !== 'foliage' && bucketKey !== 'rocks') {
             const edgeGeom = new THREE.EdgesGeometry(geom, style.creaseAngle)
             const edgeMat = new THREE.LineBasicMaterial({
               color: style.edgeColor,
               transparent: true,
-              opacity: 0.65,
+              opacity: 0.45,
               depthWrite: false,
             })
             disposables.push(edgeGeom, edgeMat)

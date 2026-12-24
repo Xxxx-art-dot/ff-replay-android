@@ -23,6 +23,7 @@ ff-replay-android/
 │       ├── solarus_pois.json          # 14 official Garena Solara POI landmarks
 │       └── config.json                # Relative ./maps/solarus.png bounds (-710..770)
 ├── tools/
+│   ├── export_solara_glb_v2.py    # UnityPy Solara GLB V2 textured exporter (LOD1/LOD2 + JPEG/PNG + UNITY_DIRECT)
 │   ├── parity.test.ts             # 18-metric Node parity verifier vs Python reference
 │   └── reference_extract_trajectories.py
 └── src/
@@ -32,11 +33,11 @@ ff-replay-android/
     ├── storage/localMatches.ts    # IndexedDB (`ff-replay-offline`) + bundled demo seeder
     ├── platform/native.ts         # Landscape lock, immersive StatusBar & Android hardware back button
     ├── scene/
-    │   ├── ReplayScene3D.tsx      # R3F Canvas + local asset loader + WebGLDisposeOnUnmount
-    │   ├── RealBuildingsLayer.tsx # Solid / 45% Tactical X-Ray / Wireframe 1-tap switcher
-    │   ├── TerrainMesh.tsx        # 128x128 heightmap shader + contours + draped Solara map
-    │   ├── PlayerCharacters.tsx   # 60 instanced humanoids (stride, aim+muzzle, crawl, heal, chute, loot, LOD)
-    │   ├── CombatLayers.tsx       # Curved Gloo, 468 shields, ballistic arcs, tracers, sparks, reloads, revives, drops, mines, explosions, Safe Zone
+    │   ├── ReplayScene3D.tsx      # Graphics V2 daylight sky dome, ACESFilmic sRGB, warm sun + hemi lighting
+    │   ├── RealBuildingsLayer.tsx # Textured Unity PBR / sunlit fallback + 1-tap Solid / 45% X-Ray / Wireframe
+    │   ├── TerrainMesh.tsx        # 128x128 heightmap + unsharp solarus.png + tiled procedural micro-detail + fog
+    │   ├── PlayerCharacters.tsx   # 60 sculpted tactical soldiers (helmet, visor, vest, backpack, rifle, sleek spec ring + nameplate)
+    │   ├── CombatLayers.tsx       # Curved frosted ribbed PBR Gloo Walls + squad base strip, hex 468 shields, arcs, tracers, zones
     │   ├── CameraRig.tsx          # Spectate (behind-shoulder + killer switch), Drone, Tactical Map
     │   ├── HeatmapOverlay.tsx     # 256x256 clash density terrain overlay
     │   └── PoiLabels.tsx          # Floating Solara POI landmark sprites
@@ -48,5 +49,6 @@ ff-replay-android/
 
 ## 3. Verified Parity & Build Commands
 - **Parity check** (`18/18 PASS`): `npm run parity` (`60` players, `14,135` posPackets, `65,227` emittedSamples, `12` zones, `150` HS hits / `41` HS knocks / `28` HS kills, `862` gloo walls, `3,132` shots, `604` heals, `104` throwables, `7` airdrops, `2,210` reloads, `5` revives, `96` mines/hazards, `21` barrel+vehicle explosions, `38` weapons).
+- **Solara Textured GLB V2 (run on VPS)**: `/tmp/unity-venv/bin/python tools/export_solara_glb_v2.py --bundles /tmp/ff-solara-bundles/gameassetbundles --out /opt/ff-replay-android/public/maps/solara_real_buildings.glb`
 - **Web + Capacitor sync**: `npm run build && npx cap sync android` (do NOT run `./gradlew` on VPS).
 - **APK Compilation**: GitHub Actions `.github/workflows/build-apk.yml` uploads `FF-Replay-3D-offline.apk`.

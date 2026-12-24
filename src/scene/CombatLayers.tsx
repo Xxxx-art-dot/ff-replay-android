@@ -17,11 +17,12 @@ export interface CombatLayersProps {
 
 const TERRAIN_Y_OFFSET = -0.08
 const SHOT_WINDOW = 0.36
-const GLOO_WORLD_WIDTH = 3.0
-const GLOO_WORLD_HEIGHT = 2.2
-const GLOO_ARC_DEPTH = 0.68
-const GLOO_THICKNESS = 0.28
-const GLOO_SEGMENTS = 10
+const GLOO_WORLD_WIDTH = 3.2
+const GLOO_WORLD_HEIGHT = 2.3
+const GLOO_ARC_DEPTH = 0.78
+const GLOO_BASE_THICKNESS = 0.44
+const GLOO_TOP_THICKNESS = 0.18
+const GLOO_SEGMENTS = 18
 const THROWABLE_PULSE_DURATION = 1.45
 const EXPLOSIVE_TYPES = new Set([601, 23, 624, 608, 196])
 const UTILITY_TYPES = new Set([617, 905415])
@@ -44,66 +45,250 @@ function resolveFloorSceneY(
   return Math.max(0.02, (wy - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET + lift)
 }
 
-/** Builds a real-scale (~3.0m x 2.2m) curved Gloo Wall geometry centered on X, bottom at Y=0, bowing along +Z. */
+/**
+ * Builds Free Fire's iconic curved ribbed Gloo Wall (~3.2m wide x 2.3m tall):
+ * thicker frosted base tapering toward a scalloped crystalline crest, with
+ * sculpted vertical frost ribs/facets and clean UVs for PBR frost maps.
+ */
 function buildCurvedGlooGeometry(): THREE.BufferGeometry {
   const segs = GLOO_SEGMENTS
+  const vRows = 4 // vertical slices from sturdy base to crested top
   const halfW = GLOO_WORLD_WIDTH * 0.5
-  const halfT = GLOO_THICKNESS * 0.5
-  const cols = segs + 1
-  const positions = new Float32Array(cols * 4 * 3)
-  const colors = new Float32Array(cols * 4 * 3)
+  const yFracs = [0.0, 0.24, 0.64, 0.92, 1.0]
+  const thickScale = [1.0, 0.84, 0.64, 0.44, 0.32]
 
-  let ptr = 0
+  const posList: number[] = []
+  const uvList: number[] = []
+  const colList: number[] = []
+
+  const pushTri = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    uv0: [number, number],
+    uv1: [number, number],
+    uv2: [number, number],
+    c0: [number, number, number],
+    c1: [number, number, number],
+    c2: [number, number, number],
+  ) => {
+    posList.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2])
+    uvList.push(uv0[0], uv0[1], uv1[0], uv1[1], uv2[0], uv2[1])
+    colList.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2])
+  }
+
+  // Precompute front and back sculpted vertex grids [col][row]
+  const frontPts: [number, number, number][][] = []
+  const backPts: [number, number, number][][] = []
+  const uvs: [number, number][][] = []
+  const cols: [number, number, number][][] = []
+
   for (let i = 0; i <= segs; i++) {
-    const u = (i / segs) * 2 - 1
+    const tCol = i / segs
+    const u = tCol * 2 - 1 // -1..+1
     const arch = 1 - u * u
     const x = u * halfW
     const zCenter = GLOO_ARC_DEPTH * arch
-    const topY = GLOO_WORLD_HEIGHT * (0.86 + 0.14 * arch)
 
+    // 7 sculpted vertical frost ribs across the curved wall
+    const ribWave = Math.cos(tCol * Math.PI * 14)
+    const ribAmp = 0.048 * ribWave * (0.45 + 0.55 * arch)
+    const crestNotch = 0.055 * Math.sin(tCol * Math.PI * 7) * arch
+    const topY = GLOO_WORLD_HEIGHT * (0.82 + 0.18 * arch) + crestNotch
+
+    // Outward normal along parabolic curve
     const dzdx = (-2 * u * GLOO_ARC_DEPTH) / halfW
     const inv = 1 / Math.hypot(1, dzdx)
     const nx = -dzdx * inv
     const nz = inv
 
-    const rim = 0.65 + 0.35 * (1 - arch)
-    const baseB = 0.62 * rim
+    const fRow: [number, number, number][] = []
+    const bRow: [number, number, number][] = []
+    const uvRow: [number, number][] = []
+    const colRow: [number, number, number][] = []
 
-    // Back-bottom, back-top, front-bottom, front-top
-    positions[ptr] = x - nx * halfT
-    positions[ptr + 1] = 0
-    positions[ptr + 2] = zCenter - nz * halfT
-    colors[ptr] = baseB
-    colors[ptr + 1] = baseB
-    colors[ptr + 2] = baseB
-    ptr += 3
+    for (let r = 0; r <= vRows; r++) {
+      const yf = yFracs[r]
+      const y = topY * yf
+      const baseHalfT =
+        (GLOO_TOP_THICKNESS + (GLOO_BASE_THICKNESS - GLOO_TOP_THICKNESS) * (1 - yf)) *
+        0.5 *
+        (0.75 + 0.25 * thickScale[r])
+      const ribMod = ribAmp * Math.sin(Math.min(1, yf * 1.15) * Math.PI * 0.85)
+      const halfT = Math.max(0.06, baseHalfT + ribMod)
+      const xInset = x * (1.0 - 0.045 * yf * yf)
 
-    positions[ptr] = x - nx * halfT * 0.75
-    positions[ptr + 1] = topY
-    positions[ptr + 2] = zCenter - nz * halfT * 0.75
-    colors[ptr] = 1
-    colors[ptr + 1] = 1
-    colors[ptr + 2] = 1
-    ptr += 3
+      fRow.push([xInset + nx * halfT, y, zCenter + nz * halfT])
+      bRow.push([xInset - nx * halfT, y, zCenter - nz * halfT])
+      uvRow.push([tCol * 1.4, yf])
 
-    positions[ptr] = x + nx * halfT
-    positions[ptr + 1] = 0
-    positions[ptr + 2] = zCenter + nz * halfT
-    colors[ptr] = baseB * 1.1
-    colors[ptr + 1] = baseB * 1.1
-    colors[ptr + 2] = baseB * 1.1
-    ptr += 3
+      const ribShade = 0.94 + 0.06 * ribWave
+      const ao = (0.82 + 0.18 * yf) * ribShade
+      colRow.push([ao * 0.93, ao * 0.97, Math.min(1.0, ao * 1.02)])
+    }
 
-    positions[ptr] = x + nx * halfT * 0.75
-    positions[ptr + 1] = topY
-    positions[ptr + 2] = zCenter + nz * halfT * 0.75
-    colors[ptr] = 1
-    colors[ptr + 1] = 1
-    colors[ptr + 2] = 1
-    ptr += 3
+    frontPts.push(fRow)
+    backPts.push(bRow)
+    uvs.push(uvRow)
+    cols.push(colRow)
   }
 
+  for (let i = 0; i < segs; i++) {
+    for (let r = 0; r < vRows; r++) {
+      pushTri(
+        frontPts[i][r],
+        frontPts[i + 1][r],
+        frontPts[i][r + 1],
+        uvs[i][r],
+        uvs[i + 1][r],
+        uvs[i][r + 1],
+        cols[i][r],
+        cols[i + 1][r],
+        cols[i][r + 1],
+      )
+      pushTri(
+        frontPts[i + 1][r],
+        frontPts[i + 1][r + 1],
+        frontPts[i][r + 1],
+        uvs[i + 1][r],
+        uvs[i + 1][r + 1],
+        uvs[i][r + 1],
+        cols[i + 1][r],
+        cols[i + 1][r + 1],
+        cols[i][r + 1],
+      )
+
+      pushTri(
+        backPts[i][r],
+        backPts[i][r + 1],
+        backPts[i + 1][r],
+        uvs[i][r],
+        uvs[i][r + 1],
+        uvs[i + 1][r],
+        cols[i][r],
+        cols[i][r + 1],
+        cols[i + 1][r],
+      )
+      pushTri(
+        backPts[i + 1][r],
+        backPts[i][r + 1],
+        backPts[i + 1][r + 1],
+        uvs[i + 1][r],
+        uvs[i][r + 1],
+        uvs[i + 1][r + 1],
+        cols[i + 1][r],
+        cols[i][r + 1],
+        cols[i + 1][r + 1],
+      )
+    }
+
+    pushTri(
+      backPts[i][vRows],
+      frontPts[i][vRows],
+      backPts[i + 1][vRows],
+      uvs[i][vRows],
+      uvs[i][vRows],
+      uvs[i + 1][vRows],
+      cols[i][vRows],
+      cols[i][vRows],
+      cols[i + 1][vRows],
+    )
+    pushTri(
+      backPts[i + 1][vRows],
+      frontPts[i][vRows],
+      frontPts[i + 1][vRows],
+      uvs[i + 1][vRows],
+      uvs[i][vRows],
+      uvs[i + 1][vRows],
+      cols[i + 1][vRows],
+      cols[i][vRows],
+      cols[i + 1][vRows],
+    )
+  }
+
+  for (let r = 0; r < vRows; r++) {
+    pushTri(
+      backPts[0][r],
+      frontPts[0][r],
+      backPts[0][r + 1],
+      uvs[0][r],
+      uvs[0][r],
+      uvs[0][r + 1],
+      cols[0][r],
+      cols[0][r],
+      cols[0][r + 1],
+    )
+    pushTri(
+      frontPts[0][r],
+      frontPts[0][r + 1],
+      backPts[0][r + 1],
+      uvs[0][r],
+      uvs[0][r + 1],
+      uvs[0][r + 1],
+      cols[0][r],
+      cols[0][r + 1],
+      cols[0][r + 1],
+    )
+
+    pushTri(
+      backPts[segs][r],
+      backPts[segs][r + 1],
+      frontPts[segs][r],
+      uvs[segs][r],
+      uvs[segs][r + 1],
+      uvs[segs][r],
+      cols[segs][r],
+      cols[segs][r + 1],
+      cols[segs][r],
+    )
+    pushTri(
+      frontPts[segs][r],
+      backPts[segs][r + 1],
+      frontPts[segs][r + 1],
+      uvs[segs][r],
+      uvs[segs][r + 1],
+      uvs[segs][r + 1],
+      cols[segs][r],
+      cols[segs][r + 1],
+      cols[segs][r + 1],
+    )
+  }
+
+  const geom = new THREE.BufferGeometry()
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(posList, 3))
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvList, 2))
+  geom.setAttribute('color', new THREE.Float32BufferAttribute(colList, 3))
+  geom.computeVertexNormals()
+  return geom
+}
+
+/** Thin curved squad-colored base collar hugging the bottom 0.16m of each Gloo Wall. */
+function buildGlooBaseStripGeometry(): THREE.BufferGeometry {
+  const segs = 12
+  const halfW = GLOO_WORLD_WIDTH * 0.506
+  const halfT = GLOO_BASE_THICKNESS * 0.56
+  const stripH = 0.16
+  const positions: number[] = []
   const indices: number[] = []
+
+  for (let i = 0; i <= segs; i++) {
+    const u = (i / segs) * 2 - 1
+    const arch = 1 - u * u
+    const x = u * halfW
+    const zCenter = GLOO_ARC_DEPTH * arch
+    const dzdx = (-2 * u * GLOO_ARC_DEPTH) / halfW
+    const inv = 1 / Math.hypot(1, dzdx)
+    const nx = -dzdx * inv
+    const nz = inv
+
+    positions.push(
+      x - nx * halfT, 0.01, zCenter - nz * halfT,
+      x - nx * halfT, stripH, zCenter - nz * halfT,
+      x + nx * halfT, 0.01, zCenter + nz * halfT,
+      x + nx * halfT, stripH, zCenter + nz * halfT,
+    )
+  }
+
   for (let i = 0; i < segs; i++) {
     const a = i * 4
     const b = (i + 1) * 4
@@ -111,21 +296,184 @@ function buildCurvedGlooGeometry(): THREE.BufferGeometry {
     indices.push(a + 2, b + 2, a + 3, b + 2, b + 3, a + 3)
     indices.push(a + 1, a + 3, b + 1, b + 1, a + 3, b + 3)
   }
-  indices.push(0, 2, 1, 2, 3, 1)
-  const r = segs * 4
-  indices.push(r, r + 1, r + 2, r + 2, r + 1, r + 3)
 
   const geom = new THREE.BufferGeometry()
-  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
   geom.setIndex(indices)
   geom.computeVertexNormals()
   return geom
 }
 
-/** Distinct translucent energy shield dome for WallType == 468. */
+/**
+ * Generates procedural frosted crystalline ice/gel PBR textures (albedo, bump, roughness)
+ * for authentic Free Fire Gloo Walls (cool pale glacier-blue/white with frozen crevices).
+ */
+function createGlooWallTextures(): {
+  albedo: THREE.CanvasTexture
+  bump: THREE.CanvasTexture
+  roughness: THREE.CanvasTexture
+} {
+  const size = 256
+  const cAlb = document.createElement('canvas')
+  const cBmp = document.createElement('canvas')
+  const cRgh = document.createElement('canvas')
+  cAlb.width = cBmp.width = cRgh.width = size
+  cAlb.height = cBmp.height = cRgh.height = size
+
+  const ctxAlb = cAlb.getContext('2d')
+  const ctxBmp = cBmp.getContext('2d')
+  const ctxRgh = cRgh.getContext('2d')
+
+  if (ctxAlb && ctxBmp && ctxRgh) {
+    const cells: { x: number; y: number; shade: number }[] = []
+    let seed = 1337
+    const rand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed / 4294967296
+    }
+    for (let i = 0; i < 42; i++) {
+      cells.push({ x: rand() * size, y: rand() * size, shade: 0.72 + rand() * 0.28 })
+    }
+
+    const imgAlb = ctxAlb.createImageData(size, size)
+    const imgBmp = ctxBmp.createImageData(size, size)
+    const imgRgh = ctxRgh.createImageData(size, size)
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size
+      for (let x = 0; x < size; x++) {
+        const u = x / size
+        let d1 = 1e9
+        let d2 = 1e9
+        let cellShade = 0.85
+        for (let i = 0; i < cells.length; i++) {
+          let dx = Math.abs(x - cells[i].x)
+          let dy = Math.abs(y - cells[i].y)
+          if (dx > size * 0.5) dx = size - dx
+          if (dy > size * 0.5) dy = size - dy
+          const dist = Math.hypot(dx * 1.28, dy * 0.78)
+          if (dist < d1) {
+            d2 = d1
+            d1 = dist
+            cellShade = cells[i].shade
+          } else if (dist < d2) {
+            d2 = dist
+          }
+        }
+
+        const edge = Math.min(1, Math.max(0, (d2 - d1) / 9.5))
+        const rib = 0.5 + 0.5 * Math.cos(u * Math.PI * 10)
+        const grain = ((Math.imul(x * 73 + y * 151, 2654435761) >>> 24) & 255) / 255
+        const heightVal = Math.min(1, Math.max(0, edge * 0.62 + rib * 0.26 + grain * 0.12))
+
+        const crevice = 1.0 - edge
+        const baseL = 0.84 + 0.14 * (1 - v) * 0.4 + 0.12 * cellShade
+        const r = Math.round(Math.min(248, Math.max(105, baseL * 238 - crevice * 98 + (grain - 0.5) * 14)))
+        const g = Math.round(Math.min(252, Math.max(138, baseL * 247 - crevice * 68 + (grain - 0.5) * 12)))
+        const b = Math.round(Math.min(255, Math.max(168, baseL * 255 - crevice * 42 + (grain - 0.5) * 10)))
+
+        const p = (y * size + x) * 4
+        imgAlb.data[p] = r
+        imgAlb.data[p + 1] = g
+        imgAlb.data[p + 2] = b
+        imgAlb.data[p + 3] = 255
+
+        const bVal = Math.round(heightVal * 255)
+        imgBmp.data[p] = bVal
+        imgBmp.data[p + 1] = bVal
+        imgBmp.data[p + 2] = bVal
+        imgBmp.data[p + 3] = 255
+
+        const rgh = Math.round((0.28 + crevice * 0.44 + grain * 0.12) * 255)
+        imgRgh.data[p] = rgh
+        imgRgh.data[p + 1] = rgh
+        imgRgh.data[p + 2] = rgh
+        imgRgh.data[p + 3] = 255
+      }
+    }
+
+    ctxAlb.putImageData(imgAlb, 0, 0)
+    ctxBmp.putImageData(imgBmp, 0, 0)
+    ctxRgh.putImageData(imgRgh, 0, 0)
+  }
+
+  const setup = (canvas: HTMLCanvasElement, isColor: boolean) => {
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    tex.minFilter = THREE.LinearMipmapLinearFilter
+    tex.magFilter = THREE.LinearFilter
+    tex.anisotropy = 4
+    tex.needsUpdate = true
+    return tex
+  }
+
+  return {
+    albedo: setup(cAlb, true),
+    bump: setup(cBmp, false),
+    roughness: setup(cRgh, false),
+  }
+}
+
+/** Procedural translucent hexagonal energy shield CanvasTexture for WallType == 468. */
+function createHexShieldTexture(): THREE.CanvasTexture {
+  const size = 256
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+
+  if (ctx) {
+    const grad = ctx.createLinearGradient(0, 0, 0, size)
+    grad.addColorStop(0, 'rgba(139, 92, 246, 0.42)')
+    grad.addColorStop(0.5, 'rgba(56, 189, 248, 0.24)')
+    grad.addColorStop(1, 'rgba(168, 85, 247, 0.48)')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, size, size)
+
+    const r = 18
+    const dx = r * 1.5
+    const dy = r * Math.sqrt(3)
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.88)'
+    ctx.lineWidth = 2.0
+
+    for (let col = -1; col <= Math.ceil(size / dx) + 1; col++) {
+      for (let row = -1; row <= Math.ceil(size / dy) + 1; row++) {
+        const cx = col * dx
+        const cy = row * dy + (col % 2 !== 0 ? dy * 0.5 : 0)
+        ctx.beginPath()
+        for (let k = 0; k < 6; k++) {
+          const ang = (Math.PI / 3) * k
+          const px = cx + r * 0.92 * Math.cos(ang)
+          const py = cy + r * 0.92 * Math.sin(ang)
+          if (k === 0) ctx.moveTo(px, py)
+          else ctx.lineTo(px, py)
+        }
+        ctx.closePath()
+        ctx.stroke()
+      }
+    }
+
+    ctx.fillStyle = 'rgba(192, 132, 252, 0.82)'
+    ctx.fillRect(0, 0, size, 6)
+    ctx.fillRect(0, size - 6, size, 6)
+  }
+
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.repeat.set(2, 1.5)
+  tex.minFilter = THREE.LinearMipmapLinearFilter
+  tex.magFilter = THREE.LinearFilter
+  tex.needsUpdate = true
+  return tex
+}
+
+/** Distinct translucent hexagonal energy shield dome for WallType == 468. */
 function buildEnergyShieldGeometry(): THREE.BufferGeometry {
-  const geom = new THREE.CylinderGeometry(1.75, 1.85, 2.35, 8, 1, true, -Math.PI * 0.38, Math.PI * 0.76)
+  const geom = new THREE.CylinderGeometry(1.78, 1.88, 2.35, 12, 1, true, -Math.PI * 0.38, Math.PI * 0.76)
   geom.translate(0, 1.175, 0)
   return geom
 }
@@ -262,6 +610,7 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
 
   const geoms = useMemo(() => {
     const gloo = buildCurvedGlooGeometry()
+    const glooBase = buildGlooBaseStripGeometry()
     const shield = buildEnergyShieldGeometry()
 
     const makeDynamicLines = (maxSegments: number) => {
@@ -288,27 +637,54 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
     const zoneCurtain = new THREE.CylinderGeometry(1, 1, 1, 64, 1, true)
     const zoneRing = new THREE.RingGeometry(0.988, 1.0, 72)
 
-    return { gloo, shield, tracer, arc, trail, sphere, ring, spark, crate, beam, zoneCurtain, zoneRing }
+    return { gloo, glooBase, shield, tracer, arc, trail, sphere, ring, spark, crate, beam, zoneCurtain, zoneRing }
   }, [MAX_ARC_SEGS, MAX_SHOTS, MAX_TRAIL_SEGS])
 
   useEffect(() => () => Object.values(geoms).forEach((g) => g.dispose()), [geoms])
 
+  const proceduralTex = useMemo(() => {
+    const glooTex = createGlooWallTextures()
+    const hexShieldTex = createHexShieldTexture()
+    return { ...glooTex, hexShieldTex }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      proceduralTex.albedo.dispose()
+      proceduralTex.bump.dispose()
+      proceduralTex.roughness.dispose()
+      proceduralTex.hexShieldTex.dispose()
+    }
+  }, [proceduralTex])
+
   const mats = useMemo(() => {
-    const gloo = new THREE.MeshBasicMaterial({
+    // Realistic Free Fire frosted crystalline ice/gel Gloo Wall (PBR daylight response, zero white glow blowout)
+    const gloo = new THREE.MeshStandardMaterial({
       color: '#ffffff',
+      map: proceduralTex.albedo,
+      bumpMap: proceduralTex.bump,
+      bumpScale: 0.085,
+      roughnessMap: proceduralTex.roughness,
+      roughness: 0.62,
+      metalness: 0.06,
       vertexColors: true,
-      transparent: true,
-      opacity: 0.82,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
+      transparent: false,
+      depthWrite: true,
       side: THREE.DoubleSide,
-      toneMapped: false,
     })
+    // Subtle thin squad-colored base collar for team readability without breaking realism
+    const glooBase = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.48,
+      metalness: 0.16,
+      side: THREE.DoubleSide,
+    })
+    // Translucent hexagonal energy shield for WallType == 468
     const shield = new THREE.MeshBasicMaterial({
-      color: '#c084fc',
+      color: '#ffffff',
+      map: proceduralTex.hexShieldTex,
       transparent: true,
-      opacity: 0.46,
-      blending: THREE.AdditiveBlending,
+      opacity: 0.78,
       depthWrite: false,
       side: THREE.DoubleSide,
       toneMapped: false,
@@ -352,32 +728,33 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
       toneMapped: false,
     })
     const blueCurtain = new THREE.MeshBasicMaterial({
-      color: '#38bdf8',
+      color: '#0284c7',
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.16,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
     const blueRing = new THREE.MeshBasicMaterial({
-      color: '#38bdf8',
+      color: '#0284c7',
       transparent: true,
       opacity: 0.88,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
     const whiteRing = new THREE.MeshBasicMaterial({
-      color: '#f8fafc',
+      color: '#ffffff',
       transparent: true,
-      opacity: 0.65,
+      opacity: 0.82,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
-    return { gloo, shield, line, trailLine, additive, crate, beam, blueCurtain, blueRing, whiteRing }
-  }, [])
+    return { gloo, glooBase, shield, line, trailLine, additive, crate, beam, blueCurtain, blueRing, whiteRing }
+  }, [proceduralTex])
 
   useEffect(() => () => Object.values(mats).forEach((m) => m.dispose()), [mats])
 
   const glooRef = useRef<THREE.InstancedMesh | null>(null)
+  const glooBaseRef = useRef<THREE.InstancedMesh | null>(null)
   const shieldRef = useRef<THREE.InstancedMesh | null>(null)
   const flightRef = useRef<THREE.InstancedMesh | null>(null)
   const blastRef = useRef<THREE.InstancedMesh | null>(null)
@@ -398,6 +775,7 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
       dummy: new THREE.Object3D(),
       c1: new THREE.Color(),
       c2: new THREE.Color(),
+      glacierWhite: new THREE.Color('#f4faff'),
       cyan: new THREE.Color('#38bdf8'),
       ice: new THREE.Color('#bae6fd'),
       violet: new THREE.Color('#c084fc'),
@@ -417,6 +795,7 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
     const white = new THREE.Color('#ffffff')
     const pairs: Array<[THREE.InstancedMesh | null, number]> = [
       [glooRef.current, MAX_GLOO],
+      [glooBaseRef.current, MAX_GLOO],
       [shieldRef.current, MAX_SHIELD],
       [flightRef.current, MAX_THROW],
       [blastRef.current, MAX_THROW],
@@ -443,7 +822,8 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
     const activeTerrain = terrainRef.current
     const ly = layersRef.current
     const bounds = replay.bounds
-    const { dummy, c1, c2, cyan, ice, violet, amber, hot, orange, crimson, hsTip, emerald, mineRed } = scratch
+    const { dummy, c1, c2, glacierWhite, cyan, ice, violet, amber, hot, orange, crimson, hsTip, emerald, mineRed } =
+      scratch
 
     const sync = (m: THREE.InstancedMesh | null, cnt: number) => {
       if (!m) return
@@ -454,7 +834,7 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
       }
     }
 
-    // 1. Curved Gloo Walls (kind != 468) & Translucent Energy Shields (WallType == 468)
+    // 1. Curved Frosted Ribbed Gloo Walls (kind != 468) & Hexagonal Energy Shields (WallType == 468)
     let gCnt = 0
     let sCnt = 0
     if (ly.gloo) {
@@ -466,16 +846,21 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
         const fade = Math.min(1, Math.max(0.1, (w.tEnd - t) / 0.2))
         const [sx, , sz] = worldToScene({ x: w.x, y: w.y, z: w.z }, bounds)
         const gy = resolveFloorSceneY(w.x, w.y, w.z, bounds, activeTerrain, 0.01)
-        // Boost readability slightly on overview while preserving ~3.0m x 2.2m aspect ratio
-        const sMul = 1.25
+        const sMul = 1.18
         dummy.position.set(sx, gy, sz)
         dummy.rotation.set(0, w.rot, 0)
         dummy.scale.set(bounds.scaleXZ * sMul, bounds.scaleY * sMul * pop * fade, bounds.scaleXZ * sMul)
         dummy.updateMatrix()
-        glooRef.current?.setMatrixAt(gCnt, dummy.matrix)
+
+        // Main frosted ice body stays cool glacier-white (only 6% whisper of squad tint)
         const tc = squadColors.get(w.teamId) ?? cyan
-        c1.copy(tc).lerp(cyan, 0.55).multiplyScalar(1.15 * fade)
+        glooRef.current?.setMatrixAt(gCnt, dummy.matrix)
+        c1.copy(glacierWhite).lerp(tc, 0.06)
         glooRef.current?.setColorAt(gCnt, c1)
+
+        // Subtle thin squad-colored base collar for clear team ownership
+        glooBaseRef.current?.setMatrixAt(gCnt, dummy.matrix)
+        glooBaseRef.current?.setColorAt(gCnt, tc)
         gCnt++
       }
 
@@ -485,19 +870,20 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
         if (t > w.tEnd || sCnt >= MAX_SHIELD) continue
         const [sx, , sz] = worldToScene({ x: w.x, y: w.y, z: w.z }, bounds)
         const gy = resolveFloorSceneY(w.x, w.y, w.z, bounds, activeTerrain, 0.02)
-        const pulse = 1 + 0.06 * Math.sin(wallClock * 9 + i)
+        const pulse = 1 + 0.04 * Math.sin(wallClock * 8 + i)
         dummy.position.set(sx, gy, sz)
         dummy.rotation.set(0, w.rot, 0)
-        dummy.scale.set(bounds.scaleXZ * 1.3 * pulse, bounds.scaleY * 1.25, bounds.scaleXZ * 1.3 * pulse)
+        dummy.scale.set(bounds.scaleXZ * 1.24 * pulse, bounds.scaleY * 1.22, bounds.scaleXZ * 1.24 * pulse)
         dummy.updateMatrix()
         shieldRef.current?.setMatrixAt(sCnt, dummy.matrix)
         const tc = squadColors.get(w.teamId) ?? violet
-        c1.copy(violet).lerp(tc, 0.35).multiplyScalar(1.25)
+        c1.copy(violet).lerp(tc, 0.3)
         shieldRef.current?.setColorAt(sCnt, c1)
         sCnt++
       }
     }
     sync(glooRef.current, gCnt)
+    sync(glooBaseRef.current, gCnt)
     sync(shieldRef.current, sCnt)
 
     // 2. Throwables: 3D ballistic trajectory arcs over roofs + in-flight sphere + ground blast rings
@@ -894,7 +1280,8 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
 
   return (
     <group name="tactical-combat-layers">
-      <instancedMesh ref={glooRef} args={[geoms.gloo, mats.gloo, MAX_GLOO]} frustumCulled={false} renderOrder={3} />
+      <instancedMesh ref={glooRef} args={[geoms.gloo, mats.gloo, MAX_GLOO]} frustumCulled={false} renderOrder={2} />
+      <instancedMesh ref={glooBaseRef} args={[geoms.glooBase, mats.glooBase, MAX_GLOO]} frustumCulled={false} renderOrder={2} />
       <instancedMesh ref={shieldRef} args={[geoms.shield, mats.shield, MAX_SHIELD]} frustumCulled={false} renderOrder={3} />
 
       <lineSegments geometry={geoms.arc} material={mats.line} frustumCulled={false} renderOrder={4} />

@@ -130,20 +130,383 @@ interface PlayerDescriptor {
   slot: string
   name: string
   teamId: number
+  colorHex: string
   color: THREE.Color
   fallbackDeathTime: number | null
   fallbackDeathPos: { x: number; y: number; z: number } | null
 }
 
+// ---------------------------------------------------------------------------
+// Sculpted Low-Poly Tactical Soldier Geometry Builders (Zero Minecraft Boxes)
+// ---------------------------------------------------------------------------
+
+interface ColoredPart {
+  geom: THREE.BufferGeometry
+  color: string
+}
+
 /**
- * 60 Articulated Low-Poly Tactical Humanoids rendered via InstancedMesh (~9 draw calls total):
- * - Head/helmet, torso/vest, 2 shoulder-pivoted arms, 2 hip-pivoted legs
- * - Procedural running stride, aiming pose + barrel muzzle flash on 0x02a8
- * - Knocked crawl/kneel pose (rec[13]==8 / 0x028b)
- * - Healing aura ring (0x02a8 IsHealing==1)
- * - Parachute dome canopy during early drop
- * - Squad-colored death loot box after elimination
- * - Smart distance LOD (collapses limbs beyond 42 scene units / in Tactical Map view)
+ * Merges multiple sculpted sub-part geometries into a single non-indexed
+ * BufferGeometry with baked vertex colors (linear-converted via THREE.Color)
+ * and smooth normals, keeping each anatomical group at 1 draw call.
+ */
+function mergeColoredParts(parts: ColoredPart[]): THREE.BufferGeometry {
+  const prepared: { pos: Float32Array; norm: Float32Array; col: Float32Array; count: number }[] = []
+  let totalVerts = 0
+
+  for (const part of parts) {
+    const g = part.geom.index ? part.geom.toNonIndexed() : part.geom.clone()
+    if (!g.attributes.normal) g.computeVertexNormals()
+    const posAttr = g.getAttribute('position') as THREE.BufferAttribute
+    const normAttr = g.getAttribute('normal') as THREE.BufferAttribute
+    const count = posAttr.count
+    const c = new THREE.Color(part.color)
+    const col = new Float32Array(count * 3)
+    for (let i = 0; i < count; i++) {
+      col[i * 3] = c.r
+      col[i * 3 + 1] = c.g
+      col[i * 3 + 2] = c.b
+    }
+    prepared.push({
+      pos: new Float32Array(posAttr.array),
+      norm: new Float32Array(normAttr.array),
+      col,
+      count,
+    })
+    totalVerts += count
+    g.dispose()
+    part.geom.dispose()
+  }
+
+  const positions = new Float32Array(totalVerts * 3)
+  const normals = new Float32Array(totalVerts * 3)
+  const colors = new Float32Array(totalVerts * 3)
+  let off = 0
+  for (const p of prepared) {
+    positions.set(p.pos, off * 3)
+    normals.set(p.norm, off * 3)
+    colors.set(p.col, off * 3)
+    off += p.count
+  }
+
+  const out = new THREE.BufferGeometry()
+  out.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  out.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  out.computeBoundingSphere()
+  return out
+}
+
+/** Sculpted athletic torso + tactical plate-carrier armor vest + compact backpack. */
+function buildSculptedTorsoGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Tapered upper torso / tactical combat shirt (wider shoulders, athletic waist)
+  const chest = new THREE.CylinderGeometry(0.148, 0.114, 0.30, 10)
+  chest.scale(1.06, 1.0, 0.74)
+  chest.translate(0, 0.02, 0)
+  parts.push({ geom: chest, color: '#3b433b' }) // matte olive-charcoal combat shirt
+
+  // Pelvis / tactical utility belt
+  const pelvis = new THREE.CylinderGeometry(0.118, 0.112, 0.10, 10)
+  pelvis.scale(1.06, 1.0, 0.78)
+  pelvis.translate(0, -0.15, 0)
+  parts.push({ geom: pelvis, color: '#272c30' }) // dark tactical belt/hips
+
+  // Armored chest vest shell (curved tapered ballistic plate carrier)
+  const vest = new THREE.CylinderGeometry(0.156, 0.132, 0.22, 10)
+  vest.scale(1.04, 1.0, 0.80)
+  vest.translate(0, 0.03, 0.005)
+  parts.push({ geom: vest, color: '#2d342e' }) // armored dark olive-slate vest
+
+  // Front chest tactical mag pouches (3 subtle beveled pods)
+  for (const px of [-0.068, 0, 0.068]) {
+    const pouch = new THREE.CapsuleGeometry(0.024, 0.04, 4, 6)
+    pouch.scale(1.0, 1.0, 0.65)
+    pouch.translate(px, -0.025, 0.125)
+    parts.push({ geom: pouch, color: '#222723' })
+  }
+
+  // Collar / neck guard
+  const collar = new THREE.CylinderGeometry(0.068, 0.088, 0.055, 8)
+  collar.translate(0, 0.185, 0)
+  parts.push({ geom: collar, color: '#303631' })
+
+  // Compact tactical backpack on upper back
+  const packMain = new THREE.CapsuleGeometry(0.088, 0.12, 4, 8)
+  packMain.scale(1.18, 1.0, 0.62)
+  packMain.translate(0, 0.04, -0.148)
+  parts.push({ geom: packMain, color: '#464137' }) // rugged coyote-olive pack
+
+  const packTop = new THREE.CylinderGeometry(0.044, 0.044, 0.16, 8)
+  packTop.rotateZ(Math.PI / 2)
+  packTop.translate(0, 0.15, -0.14)
+  parts.push({ geom: packTop, color: '#38342d' }) // bedroll / top strap
+
+  return mergeColoredParts(parts)
+}
+
+/** Rounded sculpted head + Level-2/3 tactical helmet + dark visor goggles. */
+function buildSculptedHeadGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Neck
+  const neck = new THREE.CylinderGeometry(0.048, 0.056, 0.065, 8)
+  neck.translate(0, -0.075, 0)
+  parts.push({ geom: neck, color: '#cfa07e' })
+
+  // Rounded human head / jawline
+  const head = new THREE.SphereGeometry(0.088, 10, 8)
+  head.scale(0.92, 1.06, 0.96)
+  head.translate(0, 0.005, 0.004)
+  parts.push({ geom: head, color: '#d8aa86' }) // natural skin tone
+
+  // Tactical ballistic helmet dome
+  const helmet = new THREE.SphereGeometry(0.104, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.60)
+  helmet.scale(0.98, 0.96, 1.04)
+  helmet.translate(0, 0.022, -0.004)
+  parts.push({ geom: helmet, color: '#2b322e' }) // matte charcoal-olive helmet
+
+  // Helmet rear nape rim & ear coverage
+  const nape = new THREE.CylinderGeometry(0.101, 0.106, 0.048, 10, 1, false, Math.PI * 0.62, Math.PI * 0.76)
+  nape.translate(0, -0.004, -0.006)
+  parts.push({ geom: nape, color: '#242a27' })
+
+  // Tinted tactical visor / goggles band across eyes
+  const visor = new THREE.CylinderGeometry(0.094, 0.094, 0.036, 10, 1, false, -Math.PI * 0.34, Math.PI * 0.68)
+  visor.translate(0, 0.015, 0.008)
+  parts.push({ geom: visor, color: '#141c24' })
+
+  return mergeColoredParts(parts)
+}
+
+/**
+ * Subtle squad-colored tactical accents locked to the torso+head spine:
+ * armored shoulder patches + thin helmet center stripe + subtle pack trim.
+ */
+function buildSquadAccentGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Left & right vest shoulder armor patches
+  for (const sx of [-0.158, 0.158]) {
+    const pad = new THREE.CapsuleGeometry(0.034, 0.045, 4, 6)
+    pad.scale(0.65, 1.0, 1.15)
+    pad.translate(sx, 0.135, 0.0)
+    parts.push({ geom: pad, color: '#ffffff' })
+  }
+
+  // Thin tactical center stripe along top of helmet (local to torso center y=0.65 -> head at +0.26)
+  const helmetStripe = new THREE.CapsuleGeometry(0.016, 0.105, 4, 6)
+  helmetStripe.rotateX(Math.PI / 2)
+  helmetStripe.translate(0, 0.378, -0.002)
+  parts.push({ geom: helmetStripe, color: '#ffffff' })
+
+  // Subtle horizontal squad band on upper backpack
+  const packStrip = new THREE.BoxGeometry(0.14, 0.024, 0.02)
+  packStrip.translate(0, 0.095, -0.205)
+  parts.push({ geom: packStrip, color: '#ffffff' })
+
+  return mergeColoredParts(parts)
+}
+
+/** Tapered sculpted arm pivoted at shoulder joint (0, 0, 0): sleeve + forearm + tactical glove. */
+function buildSculptedArmGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Rounded shoulder deltoid cap
+  const shoulder = new THREE.SphereGeometry(0.054, 8, 6)
+  shoulder.translate(0, -0.01, 0)
+  parts.push({ geom: shoulder, color: '#3b433b' })
+
+  // Upper arm sleeve
+  const upper = new THREE.CylinderGeometry(0.050, 0.042, 0.18, 8)
+  upper.translate(0, -0.10, 0)
+  parts.push({ geom: upper, color: '#3b433b' })
+
+  // Elbow pad
+  const elbow = new THREE.SphereGeometry(0.044, 7, 6)
+  elbow.translate(0, -0.19, 0.006)
+  parts.push({ geom: elbow, color: '#24292e' })
+
+  // Forearm (rolled tactical cuff / skin wrist)
+  const forearm = new THREE.CylinderGeometry(0.041, 0.034, 0.15, 8)
+  forearm.translate(0, -0.265, 0.012)
+  parts.push({ geom: forearm, color: '#cfa07e' })
+
+  // Dark tactical glove hand
+  const hand = new THREE.CapsuleGeometry(0.030, 0.036, 4, 6)
+  hand.translate(0, -0.355, 0.016)
+  parts.push({ geom: hand, color: '#1d2126' })
+
+  return mergeColoredParts(parts)
+}
+
+/** Tapered sculpted leg pivoted at hip joint (0, 0, 0): cargo trousers + knee pad + combat boot. */
+function buildSculptedLegGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Thigh (dark tactical cargo trousers)
+  const thigh = new THREE.CylinderGeometry(0.068, 0.052, 0.22, 8)
+  thigh.translate(0, -0.11, 0)
+  parts.push({ geom: thigh, color: '#2b3036' })
+
+  // Tactical knee pad
+  const knee = new THREE.SphereGeometry(0.054, 8, 6)
+  knee.scale(0.95, 1.0, 1.1)
+  knee.translate(0, -0.22, 0.01)
+  parts.push({ geom: knee, color: '#1c2024' })
+
+  // Tapered shin
+  const shin = new THREE.CylinderGeometry(0.050, 0.040, 0.19, 8)
+  shin.translate(0, -0.315, -0.004)
+  parts.push({ geom: shin, color: '#272c32' })
+
+  // Combat boot ankle + rugged sole + forward toe
+  const bootShaft = new THREE.CylinderGeometry(0.044, 0.046, 0.075, 8)
+  bootShaft.translate(0, -0.438, 0.004)
+  parts.push({ geom: bootShaft, color: '#181b1f' })
+
+  const bootFoot = new THREE.CapsuleGeometry(0.036, 0.062, 4, 6)
+  bootFoot.rotateX(Math.PI / 2)
+  bootFoot.scale(1.12, 0.78, 1.0)
+  bootFoot.translate(0, -0.454, 0.040)
+  parts.push({ geom: bootFoot, color: '#14171a' })
+
+  return mergeColoredParts(parts)
+}
+
+/** Recognizable modern tactical assault rifle / SMG pointing along +Z. */
+function buildTacticalRifleGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+
+  // Buttstock
+  const stock = new THREE.BoxGeometry(0.036, 0.068, 0.14)
+  stock.translate(0, -0.008, -0.13)
+  parts.push({ geom: stock, color: '#2b3036' })
+
+  // Upper & lower receiver body
+  const receiver = new THREE.BoxGeometry(0.042, 0.066, 0.21)
+  receiver.translate(0, 0.008, 0.03)
+  parts.push({ geom: receiver, color: '#1d2228' })
+
+  // Pistol grip
+  const grip = new THREE.BoxGeometry(0.030, 0.075, 0.036)
+  grip.rotateX(0.32)
+  grip.translate(0, -0.046, -0.02)
+  parts.push({ geom: grip, color: '#161a1f' })
+
+  // Curved 30-round magazine
+  const mag = new THREE.BoxGeometry(0.028, 0.115, 0.048)
+  mag.rotateX(-0.22)
+  mag.translate(0, -0.072, 0.085)
+  parts.push({ geom: mag, color: '#262b31' })
+
+  // Tactical ribbed handguard
+  const handguard = new THREE.CylinderGeometry(0.025, 0.027, 0.16, 7)
+  handguard.rotateX(Math.PI / 2)
+  handguard.translate(0, 0.012, 0.20)
+  parts.push({ geom: handguard, color: '#2d333a' })
+
+  // Slender gunmetal barrel + muzzle compensator
+  const barrel = new THREE.CylinderGeometry(0.011, 0.013, 0.16, 6)
+  barrel.rotateX(Math.PI / 2)
+  barrel.translate(0, 0.015, 0.355)
+  parts.push({ geom: barrel, color: '#14181d' })
+
+  // Compact holographic optic on top rail
+  const optic = new THREE.BoxGeometry(0.028, 0.034, 0.065)
+  optic.translate(0, 0.054, 0.04)
+  parts.push({ geom: optic, color: '#12161b' })
+
+  return mergeColoredParts(parts)
+}
+
+/** Realistic dark olive-steel death loot crate with top rim. */
+function buildLootCrateGeometry(): THREE.BufferGeometry {
+  const parts: ColoredPart[] = []
+  const base = new THREE.BoxGeometry(0.62, 0.30, 0.44)
+  base.translate(0, 0, 0)
+  parts.push({ geom: base, color: '#39413b' })
+
+  const lid = new THREE.BoxGeometry(0.66, 0.08, 0.48)
+  lid.translate(0, 0.17, 0)
+  parts.push({ geom: lid, color: '#d4dce4' })
+
+  return mergeColoredParts(parts)
+}
+
+/** Compact Free Fire-style floating nameplate CanvasTexture for the spectated player. */
+function createNameplateTexture(name: string, accentHex: string): {
+  texture: THREE.CanvasTexture
+  aspect: number
+} {
+  const label = (name || 'PLAYER').trim().slice(0, 16)
+  const font = '700 26px system-ui, -apple-system, sans-serif'
+  const measure = document.createElement('canvas').getContext('2d')
+  const textW = measure ? (measure.font = font, measure.measureText(label).width) : label.length * 16
+
+  const padX = 18
+  const dotArea = 22
+  const w = Math.max(96, Math.ceil(textW + padX * 2 + dotArea))
+  const h = 48
+
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h)
+    // Sleek compact dark translucent pill readable against bright daylight sky
+    const r = 10
+    ctx.beginPath()
+    ctx.moveTo(r + 2, 4)
+    ctx.lineTo(w - r - 2, 4)
+    ctx.quadraticCurveTo(w - 2, 4, w - 2, 4 + r)
+    ctx.lineTo(w - 2, h - 4 - r)
+    ctx.quadraticCurveTo(w - 2, h - 4, w - r - 2, h - 4)
+    ctx.lineTo(r + 2, h - 4)
+    ctx.quadraticCurveTo(2, h - 4, 2, h - 4 - r)
+    ctx.lineTo(2, 4 + r)
+    ctx.quadraticCurveTo(2, 4, r + 2, 4)
+    ctx.closePath()
+
+    ctx.fillStyle = 'rgba(12, 18, 28, 0.78)'
+    ctx.fill()
+    ctx.strokeStyle = accentHex
+    ctx.lineWidth = 2.5
+    ctx.stroke()
+
+    // Squad indicator dot
+    ctx.beginPath()
+    ctx.arc(padX + 4, h * 0.5, 6, 0, Math.PI * 2)
+    ctx.fillStyle = accentHex
+    ctx.fill()
+
+    // Crisp player name
+    ctx.font = font
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#f8fafc'
+    ctx.fillText(label, padX + dotArea, h * 0.5 + 1)
+  }
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.minFilter = THREE.LinearFilter
+  texture.magFilter = THREE.LinearFilter
+  texture.generateMipmaps = false
+  texture.needsUpdate = true
+  return { texture, aspect: w / h }
+}
+
+/**
+ * 60 Sculpted Free Fire-Style Tactical Soldiers rendered via InstancedMesh (~13 draw calls total):
+ * - Tapered anatomical torso + armored plate carrier + compact backpack
+ * - Rounded head + ballistic helmet + dark visor
+ * - Realistic matte tactical palette + subtle squad color accents (shoulder patches & helmet stripe)
+ * - Two-handed tactical rifle/SMG carry & aiming pose + barrel muzzle flash
+ * - Sleek thin subtle spectator ground ring + compact floating nameplate for spectated player
+ * - Running stride, knocked kneel/crawl, healing aura, parachute canopy, death loot crate, LOD
  */
 export function PlayerCharacters({
   replay,
@@ -186,6 +549,7 @@ export function PlayerCharacters({
         slot: String(p.playerId & 0xff),
         name: p.name,
         teamId: p.teamId,
+        colorHex: colHex,
         color: new THREE.Color(colHex),
         fallbackDeathTime: d?.time ?? null,
         fallbackDeathPos: d?.pos ?? null,
@@ -193,6 +557,30 @@ export function PlayerCharacters({
     }
     return list.slice(0, MAX_PLAYERS)
   }, [replay.players, replay.squads, replay.deaths])
+
+  // Compact floating nameplate for the currently spectated player (1 draw call)
+  const spectatedNameplate = useMemo(() => {
+    if (spectatedId === null) return null
+    const pd = playersList.find((p) => p.playerId === spectatedId)
+    if (!pd) return null
+    const { texture, aspect } = createNameplateTexture(pd.name, pd.colorHex)
+    const material = new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+      depthTest: false,
+      toneMapped: false,
+    })
+    return { texture, material, aspect }
+  }, [spectatedId, playersList])
+
+  useEffect(() => {
+    return () => {
+      spectatedNameplate?.texture.dispose()
+      spectatedNameplate?.material.dispose()
+    }
+  }, [spectatedNameplate])
 
   // Fast time-indexed lookups for shots (aiming + muzzle flash) & healing ticks (aura)
   const shotsByAttacker = useMemo(() => {
@@ -221,28 +609,27 @@ export function PlayerCharacters({
     return map
   }, [trajectories?.healing])
 
-  // Remember each player's last valid heading so idle players don't snap to 0 rad
   const lastYawRef = useRef<Float32Array>(new Float32Array(MAX_PLAYERS))
   const instanceToPlayerIdRef = useRef<number[]>([])
 
-  // Articulated limb geometries (pivoted at shoulder/hip in normalized 1-unit height character space)
+  // Sculpted anatomical geometries
   const geoms = useMemo(() => {
-    const head = new THREE.BoxGeometry(0.24, 0.24, 0.24)
-    const torso = new THREE.BoxGeometry(0.36, 0.46, 0.22)
+    const torso = buildSculptedTorsoGeometry()
+    const head = buildSculptedHeadGeometry()
+    const accent = buildSquadAccentGeometry()
+    const arm = buildSculptedArmGeometry()
+    const leg = buildSculptedLegGeometry()
+    const weapon = buildTacticalRifleGeometry()
+    const lootBox = buildLootCrateGeometry()
 
-    const arm = new THREE.BoxGeometry(0.12, 0.42, 0.12)
-    arm.translate(0, -0.19, 0) // pivot at top shoulder joint
+    const muzzle = new THREE.OctahedronGeometry(0.14, 0)
+    const aura = new THREE.RingGeometry(0.42, 0.58, 22)
+    // Realistic curved canopy dome for parachute
+    const chute = new THREE.SphereGeometry(0.95, 12, 6, 0, Math.PI * 2, 0, Math.PI * 0.44)
+    // Sleek razor-thin Free Fire spectator indicator ring
+    const specRing = new THREE.RingGeometry(0.42, 0.465, 36)
 
-    const leg = new THREE.BoxGeometry(0.14, 0.46, 0.15)
-    leg.translate(0, -0.23, 0) // pivot at top hip joint
-
-    const muzzle = new THREE.OctahedronGeometry(0.18, 0)
-    const aura = new THREE.RingGeometry(0.45, 0.66, 20)
-    const chute = new THREE.CylinderGeometry(0.85, 0.15, 0.42, 10, 1, true)
-    const lootBox = new THREE.BoxGeometry(0.62, 0.36, 0.46)
-    const specRing = new THREE.RingGeometry(0.68, 0.92, 24)
-
-    return { head, torso, arm, leg, muzzle, aura, chute, lootBox, specRing }
+    return { torso, head, accent, arm, leg, weapon, muzzle, aura, chute, lootBox, specRing }
   }, [])
 
   useEffect(() => {
@@ -252,17 +639,28 @@ export function PlayerCharacters({
   }, [geoms])
 
   const mats = useMemo(() => {
-    const body = new THREE.MeshStandardMaterial({
+    // Matte realistic tactical cloth/armor/skin (vertex-colored, smooth shaded)
+    const soldier = new THREE.MeshStandardMaterial({
       color: '#ffffff',
-      roughness: 0.45,
-      metalness: 0.15,
-      flatShading: true,
+      vertexColors: true,
+      roughness: 0.78,
+      metalness: 0.08,
+      flatShading: false,
     })
-    const limb = new THREE.MeshStandardMaterial({
-      color: '#cbd5e1',
+    // Subtle squad-colored accent patches (helmet stripe, shoulder pads, pack trim)
+    const accent = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
       roughness: 0.55,
-      metalness: 0.1,
-      flatShading: true,
+      metalness: 0.14,
+      flatShading: false,
+    })
+    // Matte dark gunmetal rifle/SMG
+    const weapon = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      vertexColors: true,
+      roughness: 0.48,
+      metalness: 0.52,
+      flatShading: false,
     })
     const muzzle = new THREE.MeshBasicMaterial({
       color: '#fef08a',
@@ -275,7 +673,7 @@ export function PlayerCharacters({
     const aura = new THREE.MeshBasicMaterial({
       color: '#10b981',
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.78,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
@@ -283,25 +681,28 @@ export function PlayerCharacters({
     })
     const chute = new THREE.MeshStandardMaterial({
       color: '#ffffff',
-      roughness: 0.5,
+      roughness: 0.62,
+      metalness: 0.05,
       side: THREE.DoubleSide,
-      flatShading: true,
+      flatShading: false,
     })
     const loot = new THREE.MeshStandardMaterial({
       color: '#ffffff',
-      roughness: 0.4,
-      metalness: 0.25,
-      flatShading: true,
+      vertexColors: true,
+      roughness: 0.58,
+      metalness: 0.18,
+      flatShading: false,
     })
+    // Sleek subtle Free Fire spectator ring (no giant neon orange slab)
     const spec = new THREE.MeshBasicMaterial({
-      color: '#f59e0b',
+      color: '#e0f2fe',
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.64,
       side: THREE.DoubleSide,
       depthWrite: false,
       toneMapped: false,
     })
-    return { body, limb, muzzle, aura, chute, loot, spec }
+    return { soldier, accent, weapon, muzzle, aura, chute, loot, spec }
   }, [])
 
   useEffect(() => {
@@ -312,27 +713,32 @@ export function PlayerCharacters({
 
   const headRef = useRef<THREE.InstancedMesh | null>(null)
   const torsoRef = useRef<THREE.InstancedMesh | null>(null)
+  const accentRef = useRef<THREE.InstancedMesh | null>(null)
   const armLRef = useRef<THREE.InstancedMesh | null>(null)
   const armRRef = useRef<THREE.InstancedMesh | null>(null)
   const legLRef = useRef<THREE.InstancedMesh | null>(null)
   const legRRef = useRef<THREE.InstancedMesh | null>(null)
+  const weaponRef = useRef<THREE.InstancedMesh | null>(null)
   const muzzleRef = useRef<THREE.InstancedMesh | null>(null)
   const auraRef = useRef<THREE.InstancedMesh | null>(null)
   const chuteRef = useRef<THREE.InstancedMesh | null>(null)
   const lootRef = useRef<THREE.InstancedMesh | null>(null)
   const specRingRef = useRef<THREE.Mesh | null>(null)
+  const specLabelRef = useRef<THREE.Sprite | null>(null)
 
   const scratch = useMemo(
     () => ({
       rootMat: new THREE.Matrix4(),
+      torsoWorldMat: new THREE.Matrix4(),
       partMat: new THREE.Matrix4(),
       pos: new THREE.Vector3(),
       quat: new THREE.Quaternion(),
       scale: new THREE.Vector3(),
       euler: new THREE.Euler(),
       color: new THREE.Color(),
+      white: new THREE.Color('#ffffff'),
       knockTint: new THREE.Color('#ef4444'),
-      helmetLight: new THREE.Color('#f8fafc'),
+      knockBodyTint: new THREE.Color('#fca5a5'),
       hotFlash: new THREE.Color('#fde047'),
       hsFlash: new THREE.Color('#ff2e55'),
       healCol: new THREE.Color('#34d399'),
@@ -346,10 +752,12 @@ export function PlayerCharacters({
     const meshes = [
       headRef.current,
       torsoRef.current,
+      accentRef.current,
       armLRef.current,
       armRRef.current,
       legLRef.current,
       legRRef.current,
+      weaponRef.current,
       muzzleRef.current,
       auraRef.current,
       chuteRef.current,
@@ -365,15 +773,30 @@ export function PlayerCharacters({
   useFrame(({ clock }) => {
     const headM = headRef.current
     const torsoM = torsoRef.current
+    const accentM = accentRef.current
     const armLM = armLRef.current
     const armRM = armRRef.current
     const legLM = legLRef.current
     const legRM = legRRef.current
+    const weaponM = weaponRef.current
     const muzzleM = muzzleRef.current
     const auraM = auraRef.current
     const chuteM = chuteRef.current
     const lootM = lootRef.current
-    if (!headM || !torsoM || !armLM || !armRM || !legLM || !legRM || !muzzleM || !auraM || !chuteM || !lootM) {
+    if (
+      !headM ||
+      !torsoM ||
+      !accentM ||
+      !armLM ||
+      !armRM ||
+      !legLM ||
+      !legRM ||
+      !weaponM ||
+      !muzzleM ||
+      !auraM ||
+      !chuteM ||
+      !lootM
+    ) {
       return
     }
 
@@ -386,6 +809,7 @@ export function PlayerCharacters({
 
     let bodyCount = 0
     let limbCount = 0
+    let weaponCount = 0
     let muzzleCount = 0
     let auraCount = 0
     let chuteCount = 0
@@ -397,14 +821,16 @@ export function PlayerCharacters({
 
     const {
       rootMat,
+      torsoWorldMat,
       partMat,
       pos,
       quat,
       scale,
       euler,
       color,
+      white,
       knockTint,
-      helmetLight,
+      knockBodyTint,
       hotFlash,
       hsFlash,
       healCol,
@@ -416,19 +842,20 @@ export function PlayerCharacters({
       const pose = samplePlayerPose(track, t)
 
       if (!pose) {
-        // If player has died by time t, render squad-colored loot box grounded at death spot
+        // Render tactical loot crate grounded at elimination spot
         if (pd.fallbackDeathTime !== null && t >= pd.fallbackDeathTime && pd.fallbackDeathPos) {
           const dp = pd.fallbackDeathPos
           const [sx, , sz] = worldToScene(dp, bounds)
           const { footSceneY } = resolveGroundedFootSceneY(dp.x, dp.y, dp.z, bounds, activeTerrain)
-          const boxS = Math.max(0.45, 3.2 * bounds.scaleXZ)
-          pos.set(sx, footSceneY + boxS * 0.2, sz)
+          const boxS = Math.max(0.42, 3.0 * bounds.scaleXZ)
+          pos.set(sx, footSceneY + boxS * 0.16, sz)
           euler.set(0, (i * 1.17) % Math.PI, 0)
           quat.setFromEuler(euler)
           scale.set(boxS, boxS, boxS)
           partMat.compose(pos, quat, scale)
           lootM.setMatrixAt(lootCount, partMat)
-          lootM.setColorAt(lootCount, pd.color)
+          color.copy(white).lerp(pd.color, 0.35)
+          lootM.setColorAt(lootCount, color)
           lootCount++
         }
         continue
@@ -443,16 +870,14 @@ export function PlayerCharacters({
         activeTerrain,
       )
 
-      // Compute camera distance for adaptive tactical readability & distance LOD
+      // Camera distance for realistic Spectate height & gentle overview readability
       const camDist = Math.hypot(
         camera.position.x - sx,
         camera.position.y - footSceneY,
         camera.position.z - sz,
       )
-      // Close spectate (~3 scene units) -> realistic ~0.42 scene height (~3m);
-      // Mid/far drone -> scales gently up to 1.35 scene units so squads pop on mobile screens
-      const distBoost = Math.min(1, Math.max(0, (camDist - 4) / 36))
-      const charH = isMapCam ? 1.45 : 0.44 + distBoost * 0.88
+      const distBoost = Math.min(1, Math.max(0, (camDist - 4.5) / 38))
+      const charH = isMapCam ? 1.4 : 0.44 + distBoost * 0.82
 
       // Check active gunfire within +-0.26s for aiming pose + muzzle flash
       let activeShot: { tx: number; tz: number; hs: boolean; age: number } | null = null
@@ -471,7 +896,7 @@ export function PlayerCharacters({
         }
       }
 
-      // Resolve facing yaw: prioritize active shot target -> movement velocity -> cached yaw
+      // Facing yaw: active shot target -> movement velocity -> cached heading
       let yaw = lastYawRef.current[i]
       if (activeShot) {
         yaw = Math.atan2(activeShot.tx - pose.x, activeShot.tz - pose.z)
@@ -485,158 +910,202 @@ export function PlayerCharacters({
       const isParachuting = t < 150 && heightAboveTerrainM > 8.5 && pose.vy < -1.2
       const showLimbs = !isMapCam && camDist < 54
 
-      // Root character transform at player's grounded feet
+      // Root character transform at grounded boot soles
       pos.set(sx, footSceneY, sz)
       euler.set(0, yaw, 0)
       quat.setFromEuler(euler)
       scale.set(charH, charH, charH)
       rootMat.compose(pos, quat, scale)
 
-      // Spectated player highlight ring
-      if (specId === pd.playerId && specRingRef.current) {
+      // Sleek subtle Free Fire spectator ground ring + compact floating nameplate
+      if (specId === pd.playerId) {
         specFound = true
-        const pulse = 1 + 0.14 * Math.sin(wallClock * 6)
-        specRingRef.current.visible = true
-        specRingRef.current.position.set(sx, footSceneY + 0.04, sz)
-        specRingRef.current.scale.setScalar(charH * 1.15 * pulse)
+        if (specRingRef.current) {
+          const pulse = 1 + 0.045 * Math.sin(wallClock * 4.2)
+          specRingRef.current.visible = true
+          specRingRef.current.position.set(sx, footSceneY + 0.025, sz)
+          specRingRef.current.scale.setScalar(charH * 0.92 * pulse)
+        }
+        if (specLabelRef.current && spectatedNameplate) {
+          specLabelRef.current.visible = true
+          const labelH = Math.max(0.14, charH * 0.26)
+          specLabelRef.current.position.set(
+            sx,
+            footSceneY + charH * (isKnocked ? 0.78 : 1.24),
+            sz,
+          )
+          specLabelRef.current.scale.set(labelH * spectatedNameplate.aspect, labelH, 1)
+        }
       }
 
-      // Torso (crawling leans forward & drops close to floor)
+      // Spine / Torso (athletic slight lean when sprinting; forward kneel/crawl when knocked)
       const stridePhase = t * 9.5 + i * 0.7
       const runAmp = Math.min(1, pose.speed / 5.5)
-      const bob = isKnocked || isParachuting ? 0 : Math.abs(Math.sin(stridePhase)) * 0.045 * runAmp
+      const bob = isKnocked || isParachuting ? 0 : Math.abs(Math.sin(stridePhase)) * 0.036 * runAmp
 
       if (isKnocked) {
         pos.set(0, 0.34, 0.05)
-        euler.set(1.05, 0, 0) // pitched forward crawling
+        euler.set(1.02, 0, 0)
       } else {
-        pos.set(0, 0.66 + bob, 0)
-        euler.set(runAmp * 0.12, 0, 0)
+        pos.set(0, 0.65 + bob, 0)
+        euler.set(runAmp * 0.14, 0, 0)
       }
       quat.setFromEuler(euler)
       scale.set(1, 1, 1)
-      partMat.compose(pos, quat, scale).premultiply(rootMat)
-      torsoM.setMatrixAt(bodyCount, partMat)
-      color.copy(pd.color)
-      if (isKnocked) color.lerp(knockTint, 0.45 + 0.25 * Math.sin(wallClock * 7))
+      torsoWorldMat.compose(pos, quat, scale).premultiply(rootMat)
+
+      // Realistic matte tactical body (only lightly tinted red when knocked)
+      torsoM.setMatrixAt(bodyCount, torsoWorldMat)
+      if (isKnocked) {
+        color.copy(white).lerp(knockBodyTint, 0.35 + 0.25 * Math.sin(wallClock * 7))
+      } else {
+        color.copy(white)
+      }
       torsoM.setColorAt(bodyCount, color)
 
-      // Head / Helmet
+      // Squad accent patches (shoulder pads, helmet stripe, pack trim) locked to torso spine
+      accentM.setMatrixAt(bodyCount, torsoWorldMat)
+      color.copy(pd.color)
       if (isKnocked) {
-        pos.set(0, 0.46, 0.28)
-        euler.set(0.35, 0, 0)
+        color.lerp(knockTint, 0.55 + 0.3 * Math.sin(wallClock * 7))
+      }
+      accentM.setColorAt(bodyCount, color)
+
+      // Head / Tactical Helmet attached cleanly to top of torso spine (zero neck gap)
+      if (isKnocked) {
+        pos.set(0, 0.25, 0.03)
+        euler.set(-0.55, 0, 0) // looking ahead while crawling
       } else {
-        pos.set(0, 1.03 + bob, 0)
-        euler.set(0, 0, 0)
+        pos.set(0, 0.26, 0)
+        euler.set(-runAmp * 0.08, 0, 0)
       }
       quat.setFromEuler(euler)
-      partMat.compose(pos, quat, scale).premultiply(rootMat)
+      partMat.compose(pos, quat, scale).premultiply(torsoWorldMat)
       headM.setMatrixAt(bodyCount, partMat)
-      color.copy(pd.color).lerp(helmetLight, 0.32)
-      headM.setColorAt(bodyCount, color)
+      headM.setColorAt(bodyCount, white)
 
       idMap.push(pd.playerId)
       bodyCount++
 
-      // Articulated limbs (culled cleanly at far LOD distance)
+      // Articulated sculpted limbs + two-handed tactical rifle
       if (showLimbs) {
-        const swing = Math.sin(stridePhase) * 0.72 * runAmp
-        const crawl = Math.sin(t * 5.0 + i) * 0.35
+        const swing = Math.sin(stridePhase) * 0.68 * runAmp
+        const crawl = Math.sin(t * 5.0 + i) * 0.32
 
-        // Left & Right Arms
         if (isKnocked) {
-          pos.set(-0.24, 0.38, 0.18)
-          euler.set(-0.55 + crawl, 0, 0)
+          // Crawling arms reaching forward
+          pos.set(-0.18, 0.36, 0.16)
+          euler.set(-0.62 + crawl, 0.08, 0.12)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.24, 0.38, 0.18)
-          euler.set(-0.55 - crawl, 0, 0)
+          pos.set(0.18, 0.36, 0.16)
+          euler.set(-0.62 - crawl, -0.08, -0.12)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armRM.setMatrixAt(limbCount, partMat)
         } else if (activeShot) {
-          // Rifle aiming pose: both arms raised forward (+Z)
-          pos.set(-0.22, 0.84 + bob, 0.04)
-          euler.set(-1.38, 0.22, 0)
+          // Two-handed rifle aiming stance (right on trigger grip, left supporting handguard)
+          pos.set(-0.175, 0.80 + bob, 0.03)
+          euler.set(-1.38, 0.42, 0.12)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.22, 0.84 + bob, 0.04)
-          euler.set(-1.45, -0.15, 0)
+          pos.set(0.175, 0.80 + bob, 0.03)
+          euler.set(-1.46, -0.22, -0.08)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armRM.setMatrixAt(limbCount, partMat)
         } else if (isParachuting) {
-          // Holding parachute risers overhead
-          pos.set(-0.24, 0.86, 0)
-          euler.set(-2.5, 0, -0.2)
+          // Hands up holding parachute risers
+          pos.set(-0.185, 0.82, 0)
+          euler.set(-2.55, 0, -0.22)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.24, 0.86, 0)
-          euler.set(-2.5, 0, 0.2)
+          pos.set(0.185, 0.82, 0)
+          euler.set(-2.55, 0, 0.22)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armRM.setMatrixAt(limbCount, partMat)
         } else {
-          pos.set(-0.25, 0.85 + bob, 0)
-          euler.set(swing, 0, 0.08)
+          // Natural Free Fire tactical two-handed rifle ready carry while running/idle
+          const carrySway = Math.sin(stridePhase) * 0.12 * runAmp
+          pos.set(-0.175, 0.79 + bob, 0.02)
+          euler.set(-0.88 + carrySway, 0.52, 0.14)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.25, 0.85 + bob, 0)
-          euler.set(-swing, 0, -0.08)
+          pos.set(0.175, 0.79 + bob, 0.02)
+          euler.set(-0.78 - carrySway, -0.34, -0.10)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           armRM.setMatrixAt(limbCount, partMat)
         }
 
-        // Left & Right Legs
+        // Sculpted tactical legs + boots
         if (isKnocked) {
-          pos.set(-0.12, 0.22, -0.14)
-          euler.set(1.32 - crawl * 0.5, 0, 0)
+          pos.set(-0.095, 0.21, -0.13)
+          euler.set(1.30 - crawl * 0.45, 0, 0)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           legLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.12, 0.22, -0.14)
-          euler.set(1.32 + crawl * 0.5, 0, 0)
+          pos.set(0.095, 0.21, -0.13)
+          euler.set(1.30 + crawl * 0.45, 0, 0)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           legRM.setMatrixAt(limbCount, partMat)
         } else {
-          pos.set(-0.11, 0.46 + bob, 0)
+          pos.set(-0.095, 0.48 + bob, 0)
           euler.set(-swing, 0, 0)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           legLM.setMatrixAt(limbCount, partMat)
 
-          pos.set(0.11, 0.46 + bob, 0)
+          pos.set(0.095, 0.48 + bob, 0)
           euler.set(swing, 0, 0)
           quat.setFromEuler(euler)
           partMat.compose(pos, quat, scale).premultiply(rootMat)
           legRM.setMatrixAt(limbCount, partMat)
         }
 
-        armLM.setColorAt(limbCount, pd.color)
-        armRM.setColorAt(limbCount, pd.color)
-        legLM.setColorAt(limbCount, pd.color)
-        legRM.setColorAt(limbCount, pd.color)
+        armLM.setColorAt(limbCount, white)
+        armRM.setColorAt(limbCount, white)
+        legLM.setColorAt(limbCount, white)
+        legRM.setColorAt(limbCount, white)
         limbCount++
+
+        // Tactical rifle held naturally in two hands (stowed while parachuting or knocked)
+        if (!isKnocked && !isParachuting) {
+          if (activeShot) {
+            pos.set(0.06, 0.76 + bob, 0.24)
+            euler.set(0, 0, 0)
+          } else {
+            const carryBob = Math.sin(stridePhase) * 0.02 * runAmp
+            pos.set(0.03, 0.62 + bob + carryBob, 0.18)
+            euler.set(0.24, -0.58 + Math.sin(stridePhase) * 0.08 * runAmp, 0.12)
+          }
+          quat.setFromEuler(euler)
+          scale.set(1, 1, 1)
+          partMat.compose(pos, quat, scale).premultiply(rootMat)
+          weaponM.setMatrixAt(weaponCount, partMat)
+          weaponM.setColorAt(weaponCount, white)
+          weaponCount++
+        }
       }
 
-      // Muzzle flash burst at weapon barrel tip
+      // Muzzle flash burst at rifle barrel tip
       if (activeShot && activeShot.age <= 0.18) {
-        const flashS = (1 - activeShot.age / 0.18) * 1.35 + 0.4
-        pos.set(0, 0.84, 0.58)
+        const flashS = (1 - activeShot.age / 0.18) * 1.25 + 0.35
+        pos.set(0.06, 0.77 + bob, 0.68)
         euler.set(0, wallClock * 12, 0)
         quat.setFromEuler(euler)
-        scale.set(flashS, flashS, flashS * 1.6)
+        scale.set(flashS, flashS, flashS * 1.65)
         partMat.compose(pos, quat, scale).premultiply(rootMat)
         muzzleM.setMatrixAt(muzzleCount, partMat)
         muzzleM.setColorAt(muzzleCount, activeShot.hs ? hsFlash : hotFlash)
@@ -658,7 +1127,7 @@ export function PlayerCharacters({
           pos.set(sx, footSceneY + 0.08 + ((wallClock * 0.8) % 0.35) * charH, sz)
           euler.set(-Math.PI / 2, 0, 0)
           quat.setFromEuler(euler)
-          scale.setScalar(charH * 1.1 * pulse)
+          scale.setScalar(charH * 1.05 * pulse)
           partMat.compose(pos, quat, scale)
           auraM.setMatrixAt(auraCount, partMat)
           auraM.setColorAt(auraCount, healCol)
@@ -668,10 +1137,10 @@ export function PlayerCharacters({
 
       // Parachute canopy dome overhead during early drop
       if (isParachuting) {
-        pos.set(0, 1.95, 0)
+        pos.set(0, 1.45, 0)
         euler.set(Math.sin(wallClock * 2.2 + i) * 0.12, 0, Math.cos(wallClock * 1.8 + i) * 0.12)
         quat.setFromEuler(euler)
-        scale.set(1.35, 1.1, 1.35)
+        scale.set(1.3, 1.0, 1.3)
         partMat.compose(pos, quat, scale).premultiply(rootMat)
         chuteM.setMatrixAt(chuteCount, partMat)
         chuteM.setColorAt(chuteCount, pd.color)
@@ -679,8 +1148,9 @@ export function PlayerCharacters({
       }
     }
 
-    if (!specFound && specRingRef.current) {
-      specRingRef.current.visible = false
+    if (!specFound) {
+      if (specRingRef.current) specRingRef.current.visible = false
+      if (specLabelRef.current) specLabelRef.current.visible = false
     }
 
     const syncMesh = (m: THREE.InstancedMesh, cnt: number) => {
@@ -693,10 +1163,12 @@ export function PlayerCharacters({
 
     syncMesh(torsoM, bodyCount)
     syncMesh(headM, bodyCount)
+    syncMesh(accentM, bodyCount)
     syncMesh(armLM, limbCount)
     syncMesh(armRM, limbCount)
     syncMesh(legLM, limbCount)
     syncMesh(legRM, limbCount)
+    syncMesh(weaponM, weaponCount)
     syncMesh(muzzleM, muzzleCount)
     syncMesh(auraM, auraCount)
     syncMesh(chuteM, chuteCount)
@@ -707,7 +1179,7 @@ export function PlayerCharacters({
     <group name="tactical-player-characters">
       <instancedMesh
         ref={torsoRef}
-        args={[geoms.torso, mats.body, MAX_PLAYERS]}
+        args={[geoms.torso, mats.soldier, MAX_PLAYERS]}
         frustumCulled={false}
         onClick={(e) => {
           if (e.instanceId === undefined) return
@@ -718,11 +1190,13 @@ export function PlayerCharacters({
           }
         }}
       />
-      <instancedMesh ref={headRef} args={[geoms.head, mats.body, MAX_PLAYERS]} frustumCulled={false} />
-      <instancedMesh ref={armLRef} args={[geoms.arm, mats.limb, MAX_PLAYERS]} frustumCulled={false} />
-      <instancedMesh ref={armRRef} args={[geoms.arm, mats.limb, MAX_PLAYERS]} frustumCulled={false} />
-      <instancedMesh ref={legLRef} args={[geoms.leg, mats.limb, MAX_PLAYERS]} frustumCulled={false} />
-      <instancedMesh ref={legRRef} args={[geoms.leg, mats.limb, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={headRef} args={[geoms.head, mats.soldier, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={accentRef} args={[geoms.accent, mats.accent, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={armLRef} args={[geoms.arm, mats.soldier, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={armRRef} args={[geoms.arm, mats.soldier, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={legLRef} args={[geoms.leg, mats.soldier, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={legRRef} args={[geoms.leg, mats.soldier, MAX_PLAYERS]} frustumCulled={false} />
+      <instancedMesh ref={weaponRef} args={[geoms.weapon, mats.weapon, MAX_PLAYERS]} frustumCulled={false} />
       <instancedMesh
         ref={muzzleRef}
         args={[geoms.muzzle, mats.muzzle, MAX_PLAYERS]}
@@ -738,7 +1212,24 @@ export function PlayerCharacters({
       <instancedMesh ref={chuteRef} args={[geoms.chute, mats.chute, MAX_PLAYERS]} frustumCulled={false} />
       <instancedMesh ref={lootRef} args={[geoms.lootBox, mats.loot, MAX_PLAYERS]} frustumCulled={false} />
 
-      <mesh ref={specRingRef} geometry={geoms.specRing} material={mats.spec} rotation={[-Math.PI / 2, 0, 0]} visible={false} renderOrder={5} />
+      <mesh
+        ref={specRingRef}
+        geometry={geoms.specRing}
+        material={mats.spec}
+        rotation={[-Math.PI / 2, 0, 0]}
+        visible={false}
+        renderOrder={5}
+      />
+
+      {spectatedNameplate && (
+        <sprite
+          ref={specLabelRef}
+          material={spectatedNameplate.material}
+          visible={false}
+          renderOrder={6}
+          frustumCulled={false}
+        />
+      )}
     </group>
   )
 }
