@@ -247,6 +247,10 @@ export function RealBuildingsLayer({
             baseAlphaTest = isAlphaCutout ? Math.max(0.42, srcStd?.alphaTest ?? 0.45) : 0
 
             const tint = srcStd?.color ? srcStd.color.clone() : new THREE.Color('#ffffff')
+            // Guard against overly dark Unity shader tint multipliers when a diffuse albedo map is present
+            if (tint.r + tint.g + tint.b < 0.35) {
+              tint.set('#ffffff')
+            }
             mat = new THREE.MeshStandardMaterial({
               map: embeddedMap,
               color: tint,

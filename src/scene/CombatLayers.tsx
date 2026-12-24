@@ -42,7 +42,7 @@ function resolveFloorSceneY(
 ): number {
   const ty = terrain ? sampleTerrainHeight(terrain, x, z) : null
   const wy = ty !== null ? Math.max(ty, y) : y
-  return Math.max(0.02, (wy - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET + lift)
+  return (wy - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET + lift
 }
 
 /**
@@ -1123,8 +1123,9 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
           const s = track[k]
           if (s[0] > t || trailSegs >= MAX_TRAIL_SEGS) break
           const [sx, , sz] = worldToScene({ x: s[1], y: s[2], z: s[3] }, bounds)
-          const { footSceneY } = resolveGroundedFootSceneY(s[1], s[2], s[3], bounds, activeTerrain)
-          const sy = footSceneY + 0.08
+          const terrainY = activeTerrain ? sampleTerrainHeight(activeTerrain, s[1], s[3]) : null
+          const clampedWorldY = terrainY !== null ? Math.max(s[2], terrainY + 0.35) : s[2]
+          const sy = (clampedWorldY - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET
           if (prev && s[0] - prev[3] <= 4.5 && Math.hypot(sx - prev[0], sz - prev[2]) < 10) {
             const fade = Math.max(0.18, 1 - (t - s[0]) / 24)
             const ptr = trailSegs * 6
@@ -1250,7 +1251,7 @@ export function CombatLayers({ replay, trajectories, terrain, time, layers }: Co
       const [bx, , bz] = worldToScene({ x: zn.bx, y: 0, z: zn.bz }, bounds)
       const br = Math.max(0.5, zn.br * bounds.scaleXZ)
       const baseFloor = activeTerrain
-        ? Math.max(0.05, ((activeTerrain.minY - bounds.baseY) * bounds.scaleY) + TERRAIN_Y_OFFSET)
+        ? (activeTerrain.minY - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET
         : 0.05
       const wallH = 18
 

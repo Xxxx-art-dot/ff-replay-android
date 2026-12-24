@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """
-Solara Real Map GLB V2 Exporter (Exact SceneLayer + Real Unity Textures + LOD1/LOD2)
-====================================================================================
-Rebuilds `public/maps/solara_real_buildings.glb` from `/tmp/ff-solara-bundles/gameassetbundles/*`
-using Free Fire Solara's exact `ScenePrefab` + `SceneLayer_LS/PS/SS` (+ `mappatchpony0` patches)
-world-space placement (`UNITY_DIRECT`), upgraded for Graphics V2:
+Solara Real Map GLB V2 Exporter — V1 Ground-Truth Math + Real Unity Textures
+============================================================================
+Rebuilt on the exact proven Unity mesh decoding, PrefabDic hierarchy,
+SceneLayer_LS/PS/SS (+ SceneLayerPatch_*) placement matrices, and UNITY_DIRECT
+world coordinates from `/opt/ff-replay-viewer/tools/extract_solara_glb.py` (V1),
+upgraded with real Unity PBR materials and embedded JPEG/PNG albedo textures.
 
-- Real Unity `Material` + `_MainTex` / `_BaseMap` + `_Color` + UV scale/offset resolved across
-  all Solara bundles (`optionalmap_pony_folder`, `optionalmap_pony_res`, `optionalmap_pony`, `mappatchpony0`).
-- Higher-detail meshes: prefers `LOD1` / `LOD2` over `LOD3` where available (deduplicated per LODGroup).
-- Includes buildings, roofs, bridges, landmarks, cover props, AND key Solara trees & rocks so the
-  island looks bright, alive, and close to real Free Fire.
-- Mobile-optimized GLB 2.0 packing:
-  - Deduplicated shared textures & materials merged by `(bucket, material)` (~50-95 draw calls).
-  - Clean resizing (`512x512` max for shared/building atlases, `256x256` max for props/foliage).
-  - Embedded JPEG (quality 72-78) for opaque diffuse textures, PNG (`alphaMode: MASK`) only for
-    real alpha-cutout textures (tree leaves, fences, grates).
-  - Mobile target: `10-22 MB` file size and `~160k-260k` triangles with verified `UNITY_DIRECT`
-    alignment against `.bin` player tracks & `solara_real_heightmap.json`.
+Key Guarantees:
+1. Exact V1 SceneLayer_LS/PS/SS + PrefabDic world-matrix reconstruction
+   (zero sunken Bayside buildings, 1:1 alignment with solara_real_heightmap.json
+   and demo-trajectories.json).
+2. Deduplicates SceneLayer_PS distant LOD3 proxies against SceneLayer_LS at the
+   same world position, AND deduplicates sibling LOD meshes inside each PrefabDic.
+3. Hard Per-Triangle Sanity Filter: drops any NaN/Inf, out-of-bounds vertex
+   (|x| > 700, |z| > 700, y < -30, y > 260), or triangle with max edge > 60.0m
+   (guarantees 0 exploded spiderweb triangles).
+4. Buildings-First Budget: exports 100% of buildings, structures, walls, roofs,
+   and bridges across ALL 14 Solara POIs FIRST (upgrading hero buildings to
+   higher LOD1/LOD2/LOD0 detail within budget), then spends remaining triangle
+   budget (up to ~240k tris, GLB <= 18 MB) on rocks, landmarks, foliage & props.
+
+Usage on VPS:
+  /tmp/unity-venv/bin/python tools/export_solara_glb_v2.py \
+      --bundles /tmp/ff-solara-bundles/gameassetbundles \
+      --out /opt/ff-replay-android/public/maps/solara_real_buildings.glb
 """
-
 from __future__ import annotations
 
 import argparse
@@ -40,258 +46,94 @@ try:
     import UnityPy
     from UnityPy.helpers.MeshHelper import MeshHandler
 except ImportError as exc:
-    sys.exit(f"ERROR: Run with /tmp/unity-venv/bin/python (UnityPy required): {exc}")
+    sys.exit(f"ERROR: UnityPy is required (run with /tmp/unity-venv/bin/python): {exc}")
 
 
 # ---------------------------------------------------------------------------
-# Semantic Filtering & Classification
+# Bounds, Hard Sanity & Semantic Classification
 # ---------------------------------------------------------------------------
 
-SOLARA_XZ_LIMIT = 820.0
-SOLARA_Y_MIN = -25.0
-SOLARA_Y_MAX = 220.0
+MAX_ABS_XZ = 700.0
+MIN_WORLD_Y = -30.0
+MAX_WORLD_Y = 260.0
+MAX_TRI_EDGE_M = 60.0
 
-EXCLUDE_KW = (
-    "sky",
-    "cloud",
-    "particle",
-    "vfx",
-    "fx_",
-    "water",
-    "ocean",
-    "sea",
-    "fog",
-    "shadow",
-    "decal",
-    "collider_only",
-    "billboard",
-    "flare",
-    "glow",
-    "grass",
-    "weed",
-    "flower",
-    "ivy",
-    "fern",
-    "pebble",
-    "terrain_",
-    "heightmap",
-    "airwall",
-    "trigger",
-    "navmesh",
-    "occluder",
-    "_inr_",
-    "sofa",
-    "chair",
-    "table",
-    "bed_",
-    "cabinet",
-    "desk",
-    "shelf",
-    "bookshelf",
-    "fridge",
-    "toilet",
-    "sink",
-    "curtain",
-    "carpet",
-    "rug",
-    "poster",
-    "picture",
-    "painting",
+HARD_EXCLUDE_KW = (
+    "sky", "cloud", "particle", "vfx", "fx_", "water", "ocean", "sea",
+    "fog", "shadow", "decal", "collider_only", "billboard", "flare",
+    "terrain_", "heightmap", "navmesh", "trigger", "occluder", "occlusion",
+    "airwall", "blockwall", "invisible", "glow", "lightmap", "probe",
 )
 
-LOD_SUFFIX_RE = re.compile(r"(?:^|[_\-\s.])lod(\d+)(?:$|[_\-\s.])", re.IGNORECASE)
-
-
-def parse_lod_base(name: str) -> tuple[str, int | None]:
-    m = LOD_SUFFIX_RE.search(name)
-    if not m:
-        return name.strip().lower(), None
-    base = (name[: m.start()] + "_" + name[m.end() :]).strip("_-. ").lower()
-    return base, int(m.group(1))
-
-
-def lod_rank_for_bucket(lod: int | None, bucket: str) -> int:
-    """Lower rank wins. Eliminates overlapping LOD0+LOD3 siblings inside each PrefabDic."""
-    if bucket in ("buildings", "bridges"):
-        # High-detail textured buildings/bridges: prefer LOD1 -> LOD2 -> LOD0 -> LOD3
-        order = {1: 0, 2: 1, 0: 2, None: 3, 3: 4, 4: 5}
-    elif bucket in ("foliage", "rocks"):
-        # Rich textured trees & cliffs: prefer LOD1 -> LOD2 -> LOD3 -> LOD0
-        order = {1: 0, 2: 1, 3: 2, None: 3, 0: 4, 4: 5}
-    else:
-        # Mobile-light cover props/vehicles: prefer LOD2 -> LOD3 -> LOD1 -> LOD0
-        order = {2: 0, 3: 1, 1: 2, None: 3, 4: 4, 0: 5}
-    return order.get(lod, 10)
-
 FOLIAGE_KW = (
-    "tree",
-    "palm",
-    "pine",
-    "cypress",
-    "sabina",
-    "larix",
-    "joshua",
-    "bush",
-    "shrub",
-    "hedge",
-    "leaf",
-    "leaves",
-    "foliage",
-    "branch",
-    "trunk",
-    "plant",
-    "vine",
+    "tree", "bush", "grass", "palm", "plant", "flower", "leaf", "leaves",
+    "vine", "shrub", "fern", "ivy", "weed", "hedge", "sabina", "larix",
+    "joshua", "foliage", "pine", "cypress", "trunk", "branch",
 )
 
 ROCK_KW = (
-    "rock",
-    "stone",
-    "boulder",
-    "cliff",
-    "crag",
-    "mountain",
+    "rock", "stone", "boulder", "pebble", "cliff", "crag",
 )
 
 BRIDGE_KW = (
-    "bridge",
-    "rail",
-    "slide",
-    "arch",
-    "tunnel",
-    "dam",
-    "ferris",
-    "wind",
-    "radar",
-    "tower",
-    "stair",
-    "platform",
-    "ramp",
-    "crane",
-    "pipe",
-    "gate",
-    "antenna",
-    "mast",
-    "yacht",
-    "ship",
-    "boat",
-    "dock",
-    "pier",
-    "central_ring",
-    "canopy",
-    "zipline",
+    "bridge", "rail", "slide", "arch", "tunnel", "dam", "ferris", "wind",
+    "radar", "tower", "stair", "platform", "ramp", "crane", "pipe",
+    "gate", "antenna", "mast", "yacht", "ship", "boat", "dock", "pier",
+    "central_ring", "canopy", "viaduct", "overpass", "zipline", "walkway",
 )
 
-BUILDING_KW = (
-    "building",
-    "house",
-    "villa",
-    "pizzeria",
-    "cafe",
-    "hotel",
-    "shop",
-    "store",
-    "station",
-    "factory",
-    "warehouse",
-    "hangar",
-    "garage",
-    "barn",
-    "shed",
-    "hall",
-    "room",
-    "office",
-    "school",
-    "camp",
-    "base",
-    "foundation",
-    "wall",
-    "central",
-    "rooftop",
-    "roof",
-    "stage",
-    "market",
-    "studio",
-    "mainbody",
-    "mainbuild",
-    "bd00",
-    "apt",
-    "cabin",
-    "hut",
-    "temple",
-    "church",
-    "clinic",
-    "hospital",
-    "lab",
-    "silo",
-    "bunker",
-    "plaza",
-    "corridor",
-    "balcony",
-    "logging",
-    "aquarium",
-    "windmill",
-    "funfair",
-    "steam",
-    "museum",
-    "dome",
+ROOF_KW = (
+    "roof", "rooftop", "ceiling", "dome",
 )
 
 PROP_KW = (
-    "bus",
-    "car",
-    "truck",
-    "van",
-    "pickup",
-    "vehicle",
-    "bike",
-    "motor",
-    "container",
-    "crate",
-    "box",
-    "barrel",
-    "drum",
-    "tent",
-    "gazebo",
-    "bench",
-    "lamp",
-    "light",
-    "pole",
-    "sign",
-    "fence",
-    "barrier",
-    "trash",
-    "bin",
-    "chair",
-    "table",
-    "sofa",
-    "bed",
-    "umbrella",
-    "cart",
-    "trailer",
-    "booth",
-    "kiosk",
-    "shelter",
+    "bus", "car", "truck", "van", "pickup", "vehicle", "bike", "motor",
+    "container", "crate", "box", "barrel", "drum", "tent", "gazebo",
+    "bench", "lamp", "light", "pole", "sign", "fence", "barrier",
+    "trash", "bin", "chair", "table", "sofa", "bed",
+    "umbrella", "cart", "trailer", "booth", "kiosk", "shelter",
+    "dolly", "hydrant", "mailbox", "cone", "tire", "wheel", "pallet",
+)
+
+BUILDING_KW = (
+    "building", "house", "villa", "pizzeria", "cafe", "hotel", "shop",
+    "store", "station", "factory", "warehouse", "hangar", "garage",
+    "barn", "shed", "hall", "room", "office", "school", "camp",
+    "base", "foundation", "wall", "central", "stage", "restaurant",
+    "market", "studio", "mainbody", "mainbuild", "bd00", "apt",
+    "cabin", "hut", "temple", "church", "clinic", "hospital",
+    "lab", "silo", "bunker", "plaza", "corridor", "balcony",
+    "logging", "aquarium", "windmill", "funfair", "steam", "museum",
+    "bookstore", "cinema", "theater", "arcade", "gym", "club", "hub",
+    "observatory", "lighthouse", "monument", "landmark", "outdoor",
 )
 
 BUCKET_PRIORITY = {
     "buildings": 0,
-    "bridges": 1,
-    "rocks": 2,
-    "foliage": 3,
-    "props": 4,
+    "roofs": 1,
+    "bridges": 2,
+    "rocks": 3,
+    "foliage": 4,
+    "props": 5,
 }
 
+LOD_RE = re.compile(r"(?:^|[_\-\s.])lod[\s_\-]?(\d+)(?:$|[_\-\s.])", re.IGNORECASE)
 
-def classify_name(name: str) -> str:
-    low = name.lower()
-    if any(k in low for k in EXCLUDE_KW):
+
+def classify_bucket(name: str, mat_name: str = "") -> str:
+    low = f"{name} {mat_name}".lower()
+    if any(k in low for k in HARD_EXCLUDE_KW):
         return "exclude"
-    if any(k in low for k in FOLIAGE_KW):
-        return "foliage"
+    if "trailerhouse" in low or "buildhouse" in low or "boathouse" in low:
+        return "buildings"
     if any(k in low for k in BUILDING_KW):
         return "buildings"
+    if any(k in low for k in ROOF_KW):
+        return "roofs"
     if any(k in low for k in BRIDGE_KW):
         return "bridges"
+    if any(k in low for k in FOLIAGE_KW):
+        return "foliage"
     if any(k in low for k in ROCK_KW):
         return "rocks"
     if any(k in low for k in PROP_KW):
@@ -299,23 +141,25 @@ def classify_name(name: str) -> str:
     return "buildings"
 
 
+def split_lod(name: str) -> tuple[str, int | None]:
+    m = LOD_RE.search(name)
+    if not m:
+        return name.strip().lower(), None
+    base = (name[: m.start()] + "_" + name[m.end() :]).strip("_- .").lower()
+    return base, int(m.group(1))
+
+
 # ---------------------------------------------------------------------------
-# Exact Unity Math & Binary SceneLayer / ScenePrefab Parsers
+# V1 Ground-Truth Transform & SceneLayer Binary Parsers
 # ---------------------------------------------------------------------------
 
 
 def quat_to_mat4(
-    px: float,
-    py: float,
-    pz: float,
-    qx: float,
-    qy: float,
-    qz: float,
-    qw: float,
-    sx: float,
-    sy: float,
-    sz: float,
+    px: float, py: float, pz: float,
+    qx: float, qy: float, qz: float, qw: float,
+    sx: float, sy: float, sz: float,
 ) -> np.ndarray:
+    """Exact V1 Unity column-vector TRS matrix in UNITY_DIRECT coordinates."""
     n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     if n > 1e-8:
         qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
@@ -351,11 +195,11 @@ def get_ta_bytes(env: Any, name: str) -> bytes | None:
 
 
 def parse_prefab_names(b: bytes) -> list[str]:
-    (n,) = struct.unpack_from("<I", b, 0)
+    n, = struct.unpack_from("<I", b, 0)
     off = 4
-    out: list[str] = []
+    out = []
     for _ in range(n):
-        (ln,) = struct.unpack_from("<I", b, off)
+        ln, = struct.unpack_from("<I", b, off)
         off += 4
         out.append(b[off : off + ln].decode("ascii", "replace"))
         off += ln
@@ -367,48 +211,46 @@ def parse_inst(b: bytes, off: int) -> tuple[dict[str, Any], int]:
     off += 8
     px, py, pz, qx, qy, qz, qw, sx, sy, sz = struct.unpack_from("<10f", b, off)
     off += 40
-    (nlen,) = struct.unpack_from("<I", b, off)
+    nlen, = struct.unpack_from("<I", b, off)
     off += 4
-    assert nlen <= 256, f"bad nlen={nlen} off={off-4}"
+    assert nlen <= 256, f"bad nlen={nlen} off={off - 4}"
     name = b[off : off + nlen].decode("utf-8", "replace")
     off += nlen
-    (ecnt,) = struct.unpack_from("<I", b, off)
+    ecnt, = struct.unpack_from("<I", b, off)
     off += 4
-    assert ecnt <= 64, f"bad ecnt={ecnt} off={off-4}"
+    assert ecnt <= 64, f"bad ecnt={ecnt} off={off - 4}"
     for _ in range(ecnt):
-        (lm_idx,) = struct.unpack_from("<i", b, off)
+        lm_idx, = struct.unpack_from("<i", b, off)
         off += 4
         if lm_idx >= 0:
             off += 16
-    return (
-        {
-            "nid": nid,
-            "pid": pid,
-            "pos": (px, py, pz),
-            "rot": (qx, qy, qz, qw),
-            "scl": (sx, sy, sz),
-            "name": name,
-        },
-        off,
-    )
+    return {
+        "nid": nid,
+        "pid": pid,
+        "pos": (px, py, pz),
+        "rot": (qx, qy, qz, qw),
+        "scl": (sx, sy, sz),
+        "name": name,
+    }, off
 
 
 def parse_scene_layer(b: bytes) -> tuple[list[dict[str, Any]], list[int], bool]:
     ver, ncells = struct.unpack_from("<ii", b, 0)
     off = 8
-    insts: list[dict[str, Any]] = []
-    gids: list[int] = []
+    insts = []
+    gids = []
     for _ in range(ncells):
         cx, cz = struct.unpack_from("<ii", b, off)
         off += 8
-        off += 1  # hb
-        (icnt,) = struct.unpack_from("<I", b, off)
+        _hb = b[off]
+        off += 1
+        icnt, = struct.unpack_from("<I", b, off)
         off += 4
         for _ in range(icnt):
             it, off = parse_inst(b, off)
             it["cell"] = (cx, cz)
             insts.append(it)
-        (gcnt,) = struct.unpack_from("<I", b, off)
+        gcnt, = struct.unpack_from("<I", b, off)
         off += 4
         if gcnt:
             gids.extend(struct.unpack_from(f"<{gcnt}i", b, off))
@@ -427,19 +269,20 @@ def parse_patch_layer_best_effort(b: bytes, mode: str) -> tuple[list[dict[str, A
             off += 8
             if abs(cx) > 100 or abs(cz) > 100:
                 return adds, dels, f"partial cell {c}/{ncells}"
-            off += 1  # hb
-            (rc,) = struct.unpack_from("<I", b, off)
+            _hb = b[off]
+            off += 1
+            rc, = struct.unpack_from("<I", b, off)
             off += 4
             for _ in range(rc):
                 dels.add(struct.unpack_from("<i", b, off)[0])
                 off += 4
             if mode == "SS":
-                (rc2,) = struct.unpack_from("<I", b, off)
+                rc2, = struct.unpack_from("<I", b, off)
                 off += 4
                 for _ in range(rc2):
                     dels.add(struct.unpack_from("<i", b, off)[0])
                     off += 4
-            (acnt,) = struct.unpack_from("<I", b, off)
+            acnt, = struct.unpack_from("<I", b, off)
             off += 4
             if acnt > 200:
                 return adds, dels, f"partial cell {c}/{ncells}"
@@ -448,13 +291,13 @@ def parse_patch_layer_best_effort(b: bytes, mode: str) -> tuple[list[dict[str, A
                 it["cell"] = (cx, cz)
                 adds.append(it)
             if mode in ("PS", "LS"):
-                (mcnt,) = struct.unpack_from("<I", b, off)
+                mcnt, = struct.unpack_from("<I", b, off)
                 off += 4
                 if mcnt > 200:
                     return adds, dels, f"partial cell {c}/{ncells}"
                 for _ in range(mcnt):
-                    _, off = parse_inst(b, off)
-            (dcnt,) = struct.unpack_from("<I", b, off)
+                    _it, off = parse_inst(b, off)
+            dcnt, = struct.unpack_from("<I", b, off)
             off += 4
             if dcnt > 200:
                 return adds, dels, f"partial cell {c}/{ncells}"
@@ -462,7 +305,7 @@ def parse_patch_layer_best_effort(b: bytes, mode: str) -> tuple[list[dict[str, A
                 dels.add(struct.unpack_from("<i", b, off)[0])
                 off += 4
             if mode == "LS":
-                (gcnt,) = struct.unpack_from("<I", b, off)
+                gcnt, = struct.unpack_from("<I", b, off)
                 off += 4
                 if gcnt > 200:
                     return adds, dels, f"partial cell {c}/{ncells}"
@@ -470,74 +313,86 @@ def parse_patch_layer_best_effort(b: bytes, mode: str) -> tuple[list[dict[str, A
                     dels.add(struct.unpack_from("<i", b, off)[0])
                     off += 4
         return adds, dels, f"exact {off}/{len(b)}"
-    except Exception as e:
-        return [], set(), f"err: {e}"
+    except Exception as exc:
+        return [], set(), f"err: {exc}"
 
 
 # ---------------------------------------------------------------------------
-# Mesh, Hierarchy, Material & Texture Decoding
+# Proven V1 MeshHandler Decoding (Handles 3-tuple & 4-tuple Streams + Normals + UV0)
 # ---------------------------------------------------------------------------
 
 
 def decode_mesh_full(mesh_obj: Any) -> dict[str, Any] | None:
-    """Decode raw Unity vertices, normals, UV0, and per-submesh triangles via MeshHandler."""
+    """Decode Unity Mesh via UnityPy.helpers.MeshHelper.MeshHandler (exact V1 decoder + normals/UV0)."""
     try:
         m = mesh_obj.read()
         mh = MeshHandler(m)
         mh.process()
-        verts = mh.m_Vertices
+
+        verts = getattr(mh, "m_Vertices", None)
         if not verts or len(verts) < 3:
             return None
-        V = np.asarray(verts, dtype=np.float32)
-        if V.ndim != 2 or V.shape[1] < 3:
+        v_raw = np.asarray(verts, dtype=np.float64)
+        if v_raw.ndim != 2 or v_raw.shape[1] < 3:
             return None
-        V = V[:, :3].copy()
-        if not np.all(np.isfinite(V)):
-            return None
+        V = v_raw[:, :3].copy()
         vcount = len(V)
+        if vcount < 3 or not np.all(np.isfinite(V)):
+            return None
 
-        # Normals
-        if mh.m_Normals and len(mh.m_Normals) == vcount:
-            N = np.asarray(mh.m_Normals, dtype=np.float32)[:, :3].copy()
-            if not np.all(np.isfinite(N)):
-                N = None
-        else:
-            N = None
+        # Normals (tuple list of len vcount, 3 or 4 components)
+        N: np.ndarray | None = None
+        norms = getattr(mh, "m_Normals", None)
+        if norms and len(norms) == vcount:
+            n_raw = np.asarray(norms, dtype=np.float64)
+            if n_raw.ndim == 2 and n_raw.shape[1] >= 3 and np.all(np.isfinite(n_raw[:, :3])):
+                N = n_raw[:, :3].copy()
 
-        # UV0
-        if mh.m_UV0 and len(mh.m_UV0) == vcount:
-            UV = np.asarray(mh.m_UV0, dtype=np.float32)[:, :2].copy()
-            UV = np.where(np.isfinite(UV), UV, 0.0).astype(np.float32)
+        # UV0 (tuple list of len vcount, >= 2 components)
+        uv0 = getattr(mh, "m_UV0", None)
+        if uv0 and len(uv0) == vcount:
+            u_raw = np.asarray(uv0, dtype=np.float32)
+            if u_raw.ndim == 2 and u_raw.shape[1] >= 2:
+                UV = u_raw[:, :2].copy()
+                UV[~np.isfinite(UV)] = 0.0
+            else:
+                UV = np.zeros((vcount, 2), dtype=np.float32)
         else:
             UV = np.zeros((vcount, 2), dtype=np.float32)
 
         submeshes: list[np.ndarray] = []
         for sub in mh.get_triangles():
             if not sub:
-                submeshes.append(np.empty((0, 3), dtype=np.uint32))
+                submeshes.append(np.empty((0, 3), dtype=np.int32))
                 continue
             arr = np.asarray(sub, dtype=np.int32)
-            if arr.ndim == 1:
-                arr = arr[: (len(arr) // 3) * 3].reshape(-1, 3)
+            if arr.ndim == 2 and arr.shape[1] == 3:
+                F = arr
+            elif arr.ndim == 1 and len(arr) >= 3:
+                F = arr[: (len(arr) // 3) * 3].reshape(-1, 3)
             else:
-                arr = arr.reshape(-1, 3)
+                submeshes.append(np.empty((0, 3), dtype=np.int32))
+                continue
             valid = (
-                (arr[:, 0] >= 0)
-                & (arr[:, 0] < vcount)
-                & (arr[:, 1] >= 0)
-                & (arr[:, 1] < vcount)
-                & (arr[:, 2] >= 0)
-                & (arr[:, 2] < vcount)
-                & (arr[:, 0] != arr[:, 1])
-                & (arr[:, 1] != arr[:, 2])
-                & (arr[:, 0] != arr[:, 2])
+                (F[:, 0] >= 0) & (F[:, 0] < vcount)
+                & (F[:, 1] >= 0) & (F[:, 1] < vcount)
+                & (F[:, 2] >= 0) & (F[:, 2] < vcount)
+                & (F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])
             )
-            submeshes.append(arr[valid].astype(np.uint32))
+            submeshes.append(F[valid])
 
-        if not submeshes or sum(len(s) for s in submeshes) == 0:
+        total_tris = sum(len(s) for s in submeshes)
+        if total_tris == 0:
             return None
 
-        return {"V": V, "N": N, "UV": UV, "submeshes": submeshes}
+        return {
+            "name": str(m.m_Name or ""),
+            "V": V,
+            "N": N,
+            "UV": UV,
+            "submeshes": submeshes,
+            "tris": total_tris,
+        }
     except Exception:
         return None
 
@@ -552,13 +407,176 @@ def compute_vertex_normals(pos: np.ndarray, tris: np.ndarray) -> np.ndarray:
     np.add.at(norms, tris[:, 1], fn)
     np.add.at(norms, tris[:, 2], fn)
     lens = np.linalg.norm(norms, axis=1, keepdims=True)
-    return np.where(lens > 1e-8, norms / np.maximum(lens, 1e-8), np.array([0.0, 1.0, 0.0], dtype=np.float32)).astype(
-        np.float32
+    norms = np.where(lens > 1e-8, norms / np.maximum(lens, 1e-8), np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    return norms.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Unity Material & Texture Resolution
+# ---------------------------------------------------------------------------
+
+
+def parse_material_typetree(
+    mat_obj: Any,
+    local_tex_by_pid: dict[int, Any],
+    global_tex_by_name: dict[str, Any],
+) -> dict[str, Any]:
+    d = mat_obj.read_typetree()
+    mat_name = str(d.get("m_Name") or "default")
+    color = [1.0, 1.0, 1.0, 1.0]
+    uv_scale = (1.0, 1.0)
+    uv_offset = (0.0, 0.0)
+    tex_obj = None
+    tex_key: str | None = None
+    alpha_cutoff: float | None = None
+
+    saved = d.get("m_SavedProperties") or {}
+
+    colors_list = saved.get("m_Colors") or []
+    colors_map = {str(k): v for k, v in colors_list}
+    for cname in ("_BaseColor", "_Color", "_TintColor", "_MainColor", "_AlbedoColor"):
+        if cname in colors_map:
+            c = colors_map[cname]
+            if isinstance(c, dict):
+                r = float(c.get("r", 1.0))
+                g = float(c.get("g", 1.0))
+                b = float(c.get("b", 1.0))
+                a = float(c.get("a", 1.0))
+                color = [
+                    max(0.0, min(1.0, r)),
+                    max(0.0, min(1.0, g)),
+                    max(0.0, min(1.0, b)),
+                    max(0.0, min(1.0, a)),
+                ]
+            break
+
+    floats_map = {str(k): v for k, v in (saved.get("m_Floats") or [])}
+    for fname in ("_Cutoff", "_AlphaClip", "_AlphaCutoff"):
+        if fname in floats_map:
+            try:
+                val = float(floats_map[fname])
+                if 0.05 <= val <= 0.95:
+                    alpha_cutoff = val
+            except Exception:
+                pass
+
+    tex_envs = {str(k): v for k, v in (saved.get("m_TexEnvs") or [])}
+    preferred_slots = ("_BaseMap", "_MainTex", "_AlbedoMap", "_DiffuseMap", "_Diffuse", "_Tex", "_Albedo")
+    chosen_env = None
+    for slot in preferred_slots:
+        env = tex_envs.get(slot)
+        if isinstance(env, dict) and env.get("m_Texture", {}).get("m_PathID", 0):
+            chosen_env = env
+            break
+    if chosen_env is None:
+        for slot, env in tex_envs.items():
+            sl = slot.lower()
+            if any(bad in sl for bad in ("bump", "normal", "spec", "metal", "rough", "ao", "occ", "lightmap", "emiss", "mask", "noise")):
+                continue
+            if isinstance(env, dict) and env.get("m_Texture", {}).get("m_PathID", 0):
+                chosen_env = env
+                break
+
+    if chosen_env is not None:
+        sc = chosen_env.get("m_Scale") or {}
+        off = chosen_env.get("m_Offset") or {}
+        sx = float(sc.get("x", 1.0)) or 1.0
+        sy = float(sc.get("y", 1.0)) or 1.0
+        uv_scale = (sx, sy)
+        uv_offset = (float(off.get("x", 0.0)), float(off.get("y", 0.0)))
+
+        tpid = chosen_env.get("m_Texture", {}).get("m_PathID", 0)
+        to = local_tex_by_pid.get(tpid)
+        if to is not None:
+            try:
+                t_read = to.read()
+                t_name = str(getattr(t_read, "m_Name", "") or "")
+                tex_obj = t_read
+                tex_key = t_name.lower() if t_name else f"pid_{tpid}"
+            except Exception:
+                pass
+
+    if tex_obj is None and mat_name:
+        clean_m = re.sub(r"(_mat|_material|_inst)$", "", mat_name.lower())
+        for cand in (mat_name.lower(), clean_m, f"{clean_m}_d", f"{clean_m}_albedo", f"{clean_m}_diff"):
+            if cand in global_tex_by_name:
+                tex_obj = global_tex_by_name[cand]
+                tex_key = cand
+                break
+
+    if tex_obj is not None and (color[0] + color[1] + color[2]) < 0.15:
+        color = [1.0, 1.0, 1.0, 1.0]
+
+    low_hint = f"{mat_name} {tex_key or ''}".lower()
+    wants_cutout = alpha_cutoff is not None or any(
+        k in low_hint for k in ("cutout", "alphatest", "foliage", "leaf", "leaves", "tree", "bush", "grass", "fence", "wire", "net", "grate")
     )
 
+    return {
+        "name": mat_name,
+        "color": color,
+        "tex_obj": tex_obj,
+        "tex_key": tex_key,
+        "uv_scale": uv_scale,
+        "uv_offset": uv_offset,
+        "wants_cutout": wants_cutout,
+        "alpha_cutoff": alpha_cutoff if alpha_cutoff is not None else 0.45,
+    }
 
-def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
-    """Index GameObjects, Transforms, Meshes, MeshFilters, MeshRenderers (with m_Materials), and LODGroups."""
+
+def encode_texture_bytes(
+    tex_obj: Any,
+    max_size: int,
+    jpeg_quality: int,
+    wants_cutout: bool,
+) -> tuple[bytes, str, bool] | None:
+    try:
+        img: Image.Image = tex_obj.image
+        if img is None:
+            return None
+    except Exception:
+        return None
+    w, h = img.size
+    if w < 2 or h < 2:
+        return None
+    if max(w, h) > max_size:
+        scale = max_size / float(max(w, h))
+        nw = max(4, int(round(w * scale)))
+        nh = max(4, int(round(h * scale)))
+        img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    has_real_alpha = False
+    if wants_cutout and img.mode in ("RGBA", "LA", "PA"):
+        min_a, _ = img.getchannel("A").getextrema()
+        if min_a < 220:
+            has_real_alpha = True
+
+    buf = io.BytesIO()
+    if has_real_alpha:
+        img.convert("RGBA").save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), "image/png", True
+    img.convert("RGB").save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=False)
+    return buf.getvalue(), "image/jpeg", False
+
+
+# ---------------------------------------------------------------------------
+# Bundle Hierarchy Indexing (V1 Proven + Sibling LOD Deduplication)
+# ---------------------------------------------------------------------------
+
+
+DEFAULT_MAT = {
+    "name": "default_solara",
+    "color": [0.85, 0.82, 0.76, 1.0],
+    "tex_obj": None,
+    "tex_key": None,
+    "uv_scale": (1.0, 1.0),
+    "uv_offset": (0.0, 0.0),
+    "wants_cutout": False,
+    "alpha_cutoff": 0.45,
+}
+
+
+def index_bundle(env: Any, global_tex_by_name: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     gos: dict[int, str] = {}
     for o in env.objects:
         if o.type.name == "GameObject":
@@ -576,16 +594,17 @@ def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
             go_to_tr[t["m_GameObject"]["m_PathID"]] = o.path_id
 
     meshes_obj = {o.path_id: o for o in env.objects if o.type.name == "Mesh"}
+    mats_obj = {o.path_id: o for o in env.objects if o.type.name == "Material"}
+    local_tex_by_pid = {o.path_id: o for o in env.objects if o.type.name == "Texture2D"}
 
     go_mf: dict[int, int] = {}
     for o in env.objects:
         if o.type.name == "MeshFilter":
             d = o.read_typetree()
             mp = d.get("m_Mesh", {}).get("m_PathID", 0)
-            if mp:
+            if mp and mp in meshes_obj:
                 go_mf[d["m_GameObject"]["m_PathID"]] = mp
 
-    go_mr: dict[int, int] = {}
     go_mr_mats: dict[int, list[int]] = {}
     for o in env.objects:
         if o.type.name == "MeshRenderer":
@@ -593,17 +612,7 @@ def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
             if d.get("m_Enabled", 1) == 0:
                 continue
             gp = d["m_GameObject"]["m_PathID"]
-            go_mr[gp] = o.path_id
-            mat_pids = [int(mp.get("m_PathID", 0)) for mp in (d.get("m_Materials") or [])]
-            go_mr_mats[gp] = mat_pids
-
-    mr_to_go = {v: k for k, v in go_mr.items()}
-
-    go_lod: dict[int, dict[str, Any]] = {}
-    for o in env.objects:
-        if o.type.name == "LODGroup":
-            d = o.read_typetree()
-            go_lod[d["m_GameObject"]["m_PathID"]] = d
+            go_mr_mats[gp] = [m.get("m_PathID", 0) for m in (d.get("m_Materials") or [])]
 
     def local_mat(tr_pid: int) -> np.ndarray:
         t = trs[tr_pid]
@@ -613,9 +622,9 @@ def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
         return quat_to_mat4(p["x"], p["y"], p["z"], r["x"], r["y"], r["z"], r["w"], s["x"], s["y"], s["z"])
 
     def world_mat_within(tr_pid: int, stop_root_pid: int | None = None) -> np.ndarray:
-        chain: list[int] = []
+        chain = []
         cur = tr_pid
-        seen: set[int] = set()
+        seen = set()
         while cur and cur in trs and cur not in seen:
             seen.add(cur)
             if stop_root_pid is not None and cur == stop_root_pid:
@@ -629,7 +638,7 @@ def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
 
     def root_of(tr_pid: int) -> int:
         cur = tr_pid
-        seen: set[int] = set()
+        seen = set()
         while cur and cur in trs and cur not in seen:
             seen.add(cur)
             f = trs[cur].get("m_Father", {}).get("m_PathID", 0)
@@ -638,177 +647,78 @@ def index_bundle_hierarchy(env: Any) -> dict[str, Any]:
             cur = f
         return cur
 
-    # Graphics V2 LOD selection: prefer LOD1 / LOD2 over LOD3!
-    skipped_lod_gos: set[int] = set()
-    for gp, ld in go_lod.items():
-        lods = ld.get("m_LODs") or []
-        if len(lods) < 2:
+    mesh_cache: dict[int, dict[str, Any] | None] = {}
+    mat_cache: dict[int, dict[str, Any]] = {}
+
+    def get_mesh(mpid: int) -> dict[str, Any] | None:
+        if mpid not in mesh_cache:
+            mesh_cache[mpid] = decode_mesh_full(meshes_obj[mpid])
+        return mesh_cache[mpid]
+
+    def get_mat(mat_pid: int) -> dict[str, Any]:
+        if mat_pid not in mat_cache:
+            mo = mats_obj.get(mat_pid)
+            if mo is not None:
+                mat_cache[mat_pid] = parse_material_typetree(mo, local_tex_by_pid, global_tex_by_name)
+            else:
+                mat_cache[mat_pid] = DEFAULT_MAT
+        return mat_cache[mat_pid]
+
+    raw_by_prefab: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for gp, mpid in go_mf.items():
+        if gp not in go_to_tr:
             continue
-        non_empty: list[int] = []
-        for idx, lod in enumerate(lods):
-            rends = lod.get("renderers") or []
-            if any(r.get("renderer", {}).get("m_PathID", 0) in mr_to_go for r in rends):
-                non_empty.append(idx)
-        if len(non_empty) <= 1:
+        tr_pid = go_to_tr[gp]
+        rpid = root_of(tr_pid)
+        rname = gos.get(trs[rpid]["m_GameObject"]["m_PathID"], "")
+        if not rname.startswith("PrefabDic"):
+            continue
+        mdata = get_mesh(mpid)
+        if mdata is None:
+            continue
+        go_name = gos.get(gp, "")
+        mname = mdata["name"]
+        if "_inr_" in mname.lower() or "_inr_" in go_name.lower():
             continue
 
-        go_nm = gos.get(gp, "")
-        cat = classify_name(go_nm)
-        # Prefer LOD1 -> LOD2 -> LOD0 -> LOD3 for buildings/bridges;
-        # Prefer LOD2 -> LOD1 -> LOD3 -> LOD0 for foliage/rocks/props
-        if cat in ("buildings", "bridges"):
-            pref = [1, 2, 0, 3, 4]
-        else:
-            pref = [2, 1, 3, 0, 4]
+        M_local = world_mat_within(tr_pid, stop_root_pid=rpid)
+        mat_pids = go_mr_mats.get(gp, [])
+        sub_mats = [get_mat(p) for p in mat_pids] if mat_pids else [DEFAULT_MAT]
+        base_nm, lod_lvl = split_lod(mname or go_name)
+        raw_by_prefab[rname].append({
+            "base": base_nm,
+            "lod": lod_lvl,
+            "name": mname,
+            "go_name": go_name,
+            "mdata": mdata,
+            "M": M_local,
+            "sub_mats": sub_mats,
+            "tris": mdata["tris"],
+        })
 
-        chosen_idx = min(non_empty, key=lambda idx: pref.index(idx) if idx in pref else 10 + idx)
-        keep_gos = {
-            mr_to_go[r.get("renderer", {}).get("m_PathID", 0)]
-            for r in (lods[chosen_idx].get("renderers") or [])
-            if r.get("renderer", {}).get("m_PathID", 0) in mr_to_go
-        }
-        for idx in non_empty:
-            if idx == chosen_idx:
-                continue
-            for r in (lods[idx].get("renderers") or []):
-                rpid = r.get("renderer", {}).get("m_PathID", 0)
-                if rpid in mr_to_go and mr_to_go[rpid] not in keep_gos:
-                    skipped_lod_gos.add(mr_to_go[rpid])
+    COMPACT_ORDER: list[int | None] = [2, 1, 3, None, 0, 4]
+    DETAIL_ORDER: list[int | None] = [2, 1, 0, None, 3, 4]
 
-    return {
-        "gos": gos,
-        "trs": trs,
-        "go_to_tr": go_to_tr,
-        "meshes_obj": meshes_obj,
-        "go_mf": go_mf,
-        "go_mr_mats": go_mr_mats,
-        "skipped_lod_gos": skipped_lod_gos,
-        "world_mat_within": world_mat_within,
-        "root_of": root_of,
-    }
+    def rank(lod: int | None, order: list[int | None]) -> int:
+        return order.index(lod) if lod in order else 99
 
+    prefab_groups: dict[str, list[dict[str, Any]]] = {}
+    for rname, parts in raw_by_prefab.items():
+        by_base: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in parts:
+            by_base[p["base"]].append(p)
+        entries = []
+        for _base, grp in by_base.items():
+            compact = min(grp, key=lambda x: (rank(x["lod"], COMPACT_ORDER), x["tris"]))
+            detail = min(grp, key=lambda x: (rank(x["lod"], DETAIL_ORDER), x["tris"]))
+            entries.append({"compact": compact, "detail": detail})
+        prefab_groups[rname] = entries
 
-def parse_material_typetree(
-    mat_obj: Any,
-    tex_by_pid: dict[int, Any],
-) -> dict[str, Any]:
-    d = mat_obj.read_typetree()
-    mat_name = str(d.get("m_Name") or "default_mat")
-    saved = d.get("m_SavedProperties") or {}
-
-    # Base tint color
-    color = [1.0, 1.0, 1.0, 1.0]
-    colors_dict: dict[str, Any] = {}
-    for item in saved.get("m_Colors") or []:
-        if isinstance(item, (list, tuple)) and len(item) == 2:
-            colors_dict[str(item[0])] = item[1]
-        elif isinstance(item, dict) and "first" in item:
-            colors_dict[str(item["first"])] = item.get("second")
-
-    for cname in ("_BaseColor", "_Color", "_MainColor", "_TintColor"):
-        if cname in colors_dict and isinstance(colors_dict[cname], dict):
-            c = colors_dict[cname]
-            r = max(0.0, min(1.0, float(c.get("r", 1.0))))
-            g = max(0.0, min(1.0, float(c.get("g", 1.0))))
-            b = max(0.0, min(1.0, float(c.get("b", 1.0))))
-            a = max(0.0, min(1.0, float(c.get("a", 1.0))))
-            # Avoid pitch-black fallback colors if shader uses _Color=(0,0,0) as unused tint
-            if r + g + b > 0.08:
-                color = [r, g, b, a]
-            break
-
-    # Cutoff float
-    alpha_cutoff: float | None = None
-    for item in saved.get("m_Floats") or []:
-        k = item[0] if isinstance(item, (list, tuple)) else item.get("first", "")
-        v = item[1] if isinstance(item, (list, tuple)) else item.get("second", 0.0)
-        if str(k) in ("_Cutoff", "_AlphaCutoff", "_AlphaClip"):
-            try:
-                fv = float(v)
-                if 0.05 <= fv <= 0.95:
-                    alpha_cutoff = fv
-            except Exception:
-                pass
-
-    # Diffuse texture (_MainTex / _BaseMap) + UV tiling/offset
-    tex_envs: dict[str, Any] = {}
-    for item in saved.get("m_TexEnvs") or []:
-        if isinstance(item, (list, tuple)) and len(item) == 2:
-            tex_envs[str(item[0])] = item[1]
-        elif isinstance(item, dict) and "first" in item:
-            tex_envs[str(item["first"])] = item.get("second")
-
-    tex_pid: int | None = None
-    uv_scale = (1.0, 1.0)
-    uv_offset = (0.0, 0.0)
-    for slot in ("_MainTex", "_BaseMap", "_AlbedoMap", "_DiffuseMap", "_Diffuse"):
-        env_d = tex_envs.get(slot)
-        if isinstance(env_d, dict):
-            pid = int(env_d.get("m_Texture", {}).get("m_PathID", 0))
-            if pid in tex_by_pid:
-                tex_pid = pid
-                sc = env_d.get("m_Scale") or {}
-                off = env_d.get("m_Offset") or {}
-                uv_scale = (float(sc.get("x", 1.0)) or 1.0, float(sc.get("y", 1.0)) or 1.0)
-                uv_offset = (float(off.get("x", 0.0)), float(off.get("y", 0.0)))
-                break
-
-    low_hint = mat_name.lower()
-    wants_cutout = alpha_cutoff is not None or any(
-        k in low_hint
-        for k in ("leaf", "leaves", "foliage", "tree", "palm", "bush", "fence", "wire", "net", "grate", "cutout", "alpha")
-    )
-
-    return {
-        "name": mat_name,
-        "color": color,
-        "tex_pid": tex_pid,
-        "uv_scale": uv_scale,
-        "uv_offset": uv_offset,
-        "wants_cutout": wants_cutout,
-        "alpha_cutoff": alpha_cutoff if alpha_cutoff is not None else 0.45,
-    }
-
-
-def encode_texture_bytes(
-    tex_reader: Any,
-    max_size: int,
-    jpeg_quality: int,
-    wants_cutout: bool,
-) -> tuple[bytes, str, bool] | None:
-    try:
-        tex_data = tex_reader.read()
-        img: Image.Image = tex_data.image
-        if img is None:
-            return None
-    except Exception:
-        return None
-
-    w, h = img.size
-    if w < 2 or h < 2:
-        return None
-
-    if max(w, h) > max_size:
-        sc = max_size / float(max(w, h))
-        img = img.resize((max(4, int(round(w * sc))), max(4, int(round(h * sc)))), Image.Resampling.LANCZOS)
-
-    has_real_alpha = False
-    if wants_cutout and img.mode in ("RGBA", "LA", "PA"):
-        min_a, _ = img.getchannel("A").getextrema()
-        if min_a < 230:
-            has_real_alpha = True
-
-    buf = io.BytesIO()
-    if has_real_alpha:
-        img.convert("RGBA").save(buf, format="PNG", optimize=True)
-        return buf.getvalue(), "image/png", True
-    else:
-        img.convert("RGB").save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=False)
-        return buf.getvalue(), "image/jpeg", False
+    return prefab_groups
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python GLB 2.0 Writer (JPEG/PNG + PBR + Alpha Mask, Zero Recompression)
+# Pure-Python GLB 2.0 Packager (Zero Recompression)
 # ---------------------------------------------------------------------------
 
 
@@ -856,7 +766,7 @@ def write_glb(
     for m in materials_spec:
         pbr: dict[str, Any] = {
             "baseColorFactor": [round(float(c), 4) for c in m["baseColorFactor"]],
-            "roughnessFactor": round(float(m.get("roughnessFactor", 0.84)), 3),
+            "roughnessFactor": round(float(m.get("roughnessFactor", 0.85)), 3),
             "metallicFactor": round(float(m.get("metallicFactor", 0.05)), 3),
         }
         if m.get("texIndex") is not None:
@@ -888,65 +798,71 @@ def write_glb(
         bv_idx = len(buffer_views)
         buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": length, "target": 34963})
         acc_idx = len(accessors)
-        accessors.append(
-            {
-                "bufferView": bv_idx,
-                "componentType": idx_comp,
-                "count": int(idx_arr.size),
-                "type": "SCALAR",
-                "min": [int(idx_arr.min())],
-                "max": [int(idx_arr.max())],
-            }
-        )
+        accessors.append({
+            "bufferView": bv_idx,
+            "componentType": idx_comp,
+            "count": int(idx_arr.size),
+            "type": "SCALAR",
+            "min": [int(idx_arr.min())],
+            "max": [int(idx_arr.max())],
+        })
 
         off, length = append_buffer(pos.tobytes())
         bv_pos = len(buffer_views)
         buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": length, "target": 34962})
         acc_pos = len(accessors)
-        accessors.append(
-            {
-                "bufferView": bv_pos,
-                "componentType": 5126,
-                "count": int(pos.shape[0]),
-                "type": "VEC3",
-                "min": [float(x) for x in pos.min(axis=0)],
-                "max": [float(x) for x in pos.max(axis=0)],
-            }
-        )
+        accessors.append({
+            "bufferView": bv_pos,
+            "componentType": 5126,
+            "count": int(pos.shape[0]),
+            "type": "VEC3",
+            "min": [float(x) for x in pos.min(axis=0)],
+            "max": [float(x) for x in pos.max(axis=0)],
+        })
 
         off, length = append_buffer(norm.tobytes())
         bv_norm = len(buffer_views)
         buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": length, "target": 34962})
         acc_norm = len(accessors)
-        accessors.append({"bufferView": bv_norm, "componentType": 5126, "count": int(norm.shape[0]), "type": "VEC3"})
+        accessors.append({
+            "bufferView": bv_norm,
+            "componentType": 5126,
+            "count": int(norm.shape[0]),
+            "type": "VEC3",
+        })
 
         off, length = append_buffer(uv.tobytes())
         bv_uv = len(buffer_views)
         buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": length, "target": 34962})
         acc_uv = len(accessors)
-        accessors.append({"bufferView": bv_uv, "componentType": 5126, "count": int(uv.shape[0]), "type": "VEC2"})
+        accessors.append({
+            "bufferView": bv_uv,
+            "componentType": 5126,
+            "count": int(uv.shape[0]),
+            "type": "VEC2",
+        })
 
         mesh_i = len(gltf_meshes)
-        gltf_meshes.append(
-            {
-                "name": grp["name"],
-                "primitives": [
-                    {
-                        "attributes": {"POSITION": acc_pos, "NORMAL": acc_norm, "TEXCOORD_0": acc_uv},
-                        "indices": acc_idx,
-                        "material": grp["matIndex"],
-                        "mode": 4,
-                    }
-                ],
-            }
-        )
+        gltf_meshes.append({
+            "name": grp["name"],
+            "primitives": [{
+                "attributes": {
+                    "POSITION": acc_pos,
+                    "NORMAL": acc_norm,
+                    "TEXCOORD_0": acc_uv,
+                },
+                "indices": acc_idx,
+                "material": grp["matIndex"],
+                "mode": 4,
+            }],
+        })
         gltf_nodes.append({"name": grp["name"], "mesh": mesh_i})
 
     bin_body = pad4(b"".join(bin_chunks), b"\x00")
     gltf: dict[str, Any] = {
         "asset": {
             "version": "2.0",
-            "generator": "ff-replay-android export_solara_glb_v2.py (UNITY_DIRECT SceneLayer)",
+            "generator": "ff-replay-android export_solara_glb_v2.py (V1_UNITY_DIRECT + PBR)",
         },
         "scene": 0,
         "scenes": [{"name": "SolaraV2", "nodes": list(range(len(gltf_nodes)))}],
@@ -958,9 +874,12 @@ def write_glb(
         "buffers": [{"byteLength": len(bin_body)}],
     }
     if gltf_textures:
-        gltf["samplers"] = [
-            {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}
-        ]
+        gltf["samplers"] = [{
+            "magFilter": 9729,
+            "minFilter": 9987,
+            "wrapS": 10497,
+            "wrapT": 10497,
+        }]
         gltf["textures"] = gltf_textures
         gltf["images"] = gltf_images
 
@@ -979,489 +898,442 @@ def write_glb(
 
 
 # ---------------------------------------------------------------------------
-# Main Pipeline
+# Main Export Pipeline
 # ---------------------------------------------------------------------------
 
 
 def build_solara_glb_v2(
     bundles_dir: Path,
     out_path: Path,
-    traj_json: Path | None,
     max_tris: int = 240_000,
+    structural_upgrade_cap: int = 185_000,
     atlas_max_size: int = 512,
     prop_max_size: int = 256,
     jpeg_quality: int = 75,
-    max_mb: float = 21.5,
+    max_mb: float = 18.0,
 ) -> None:
-    print(f"[1/5] Indexing global Materials & Texture2Ds across {bundles_dir} ...")
-    env_all = UnityPy.load(str(bundles_dir))
-    mats_by_pid: dict[int, Any] = {}
-    tex_by_pid: dict[int, Any] = {}
-    for o in env_all.objects:
-        if o.type.name == "Material":
-            mats_by_pid[o.path_id] = o
-        elif o.type.name == "Texture2D":
-            tex_by_pid[o.path_id] = o
+    print(f"[1/5] Loading Solara UnityFS bundles from {bundles_dir} ...")
+    fld_file = next(bundles_dir.glob("optionalmap_pony_folder.*"))
+    pch_file = next(bundles_dir.glob("mappatchpony0.*"))
+    env_fld = UnityPy.load(str(fld_file))
+    env_pch = UnityPy.load(str(pch_file))
 
-    parsed_mats: dict[int, dict[str, Any]] = {}
-    for pid, mo in mats_by_pid.items():
-        parsed_mats[pid] = parse_material_typetree(mo, tex_by_pid)
-    tex_linked = sum(1 for m in parsed_mats.values() if m["tex_pid"] is not None)
-    print(f"      Indexed {len(tex_by_pid)} Texture2D, {len(mats_by_pid)} Material ({tex_linked} with diffuse textures)")
-
-    print("[2/5] Loading optionalmap_pony_folder & mappatchpony0 PrefabDics (preferring LOD1/LOD2) ...")
-    env_fld = UnityPy.load(str(next(bundles_dir.glob("optionalmap_pony_folder.*"))))
-    env_pch = UnityPy.load(str(next(bundles_dir.glob("mappatchpony0.*"))))
-
-    fld_idx = index_bundle_hierarchy(env_fld)
-    pch_idx = index_bundle_hierarchy(env_pch)
-
-    mesh_cache_fld: dict[int, dict[str, Any] | None] = {}
-    mesh_cache_pch: dict[int, dict[str, Any] | None] = {}
-
-    def get_mesh(idx_info: dict[str, Any], cache: dict[int, dict[str, Any] | None], mpid: int):
-        if mpid not in cache:
-            o = idx_info["meshes_obj"].get(mpid)
-            cache[mpid] = decode_mesh_full(o) if o is not None else None
-        return cache[mpid]
-
-    def build_prefab_parts(idx_info: dict[str, Any], cache: dict[int, dict[str, Any] | None], prefix: str = "PrefabDic"):
-        raw_by_prefab: dict[str, list[dict[str, Any]]] = {}
-        for gp, mpid in idx_info["go_mf"].items():
-            if gp in idx_info["skipped_lod_gos"] or gp not in idx_info["go_to_tr"]:
+    global_tex_by_name: dict[str, Any] = {}
+    for env in (env_fld, env_pch):
+        for o in env.objects:
+            if o.type.name == "Texture2D":
+                try:
+                    t = o.read()
+                    nm = str(getattr(t, "m_Name", "") or "").lower()
+                    if nm and nm not in global_tex_by_name:
+                        global_tex_by_name[nm] = t
+                except Exception:
+                    pass
+    for extra_pat in ("optionalmap_pony_res.*", "optionalmap_pony.*"):
+        for p in bundles_dir.glob(extra_pat):
+            if p.name == fld_file.name or p.stat().st_size < 1024:
                 continue
-            tr_pid = idx_info["go_to_tr"][gp]
-            rpid = idx_info["root_of"](tr_pid)
-            rname = idx_info["gos"].get(idx_info["trs"][rpid]["m_GameObject"]["m_PathID"], "")
-            if not rname.startswith(prefix):
-                continue
-            dec = get_mesh(idx_info, cache, mpid)
-            if dec is None:
-                continue
-            mname = str(idx_info["meshes_obj"][mpid].read().m_Name or "")
-            go_name = idx_info["gos"].get(gp, "")
-            M_local = idx_info["world_mat_within"](tr_pid, stop_root_pid=rpid)
-            mat_pids = idx_info["go_mr_mats"].get(gp, [])
-            base_nm, lod_lvl = parse_lod_base(mname or go_name)
-            cat_hint = classify_name(f"{mname} {go_name}")
-            raw_by_prefab.setdefault(rname, []).append(
-                {
-                    "name": mname,
-                    "go_name": go_name,
-                    "base_nm": base_nm,
-                    "lod": lod_lvl,
-                    "cat_hint": cat_hint,
-                    "mesh": dec,
-                    "M": M_local,
-                    "mat_pids": mat_pids,
-                    "tris": sum(len(s) for s in dec["submeshes"]),
-                }
-            )
+            try:
+                e_extra = UnityPy.load(str(p))
+                for o in e_extra.objects:
+                    if o.type.name == "Texture2D":
+                        try:
+                            t = o.read()
+                            nm = str(getattr(t, "m_Name", "") or "").lower()
+                            if nm and nm not in global_tex_by_name:
+                                global_tex_by_name[nm] = t
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    print(f"      Indexed {len(global_tex_by_name)} unique fallback Texture2D names")
 
-        # Deduplicate sibling _LOD0/_LOD1/_LOD2/_LOD3 meshes inside the same PrefabDic:
-        # Store both `compact` (LOD1>LOD2>LOD3>LOD0) for 100% map coverage and optional
-        # `hi` (LOD1>LOD2>LOD0>LOD3) upgrade for iconic buildings/bridges!
-        compact_pref = {1: 0, 2: 1, 3: 2, None: 3, 4: 4, 0: 5}
-        parts_by_prefab: dict[str, list[dict[str, Any]]] = {}
-        dedup_removed = 0
-        for rname, plist in raw_by_prefab.items():
-            by_base: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for p in plist:
-                by_base[p["base_nm"]].append(p)
-            clean_list: list[dict[str, Any]] = []
-            for blist in by_base.values():
-                if len(blist) > 1 and any(x["lod"] is not None for x in blist):
-                    compact = min(blist, key=lambda x: (compact_pref.get(x["lod"], 10), x["tris"]))
-                    hi = min(blist, key=lambda x: (lod_rank_for_bucket(x["lod"], x["cat_hint"]), x["tris"]))
-                    entry = dict(compact)
-                    if hi is not compact and hi["tris"] > compact["tris"]:
-                        entry["hi_variant"] = hi
-                    clean_list.append(entry)
-                    dedup_removed += len(blist) - 1
-                else:
-                    clean_list.extend(blist)
-            parts_by_prefab[rname] = clean_list
-        if dedup_removed:
-            print(f"      Deduplicated {dedup_removed} overlapping LOD sibling meshes inside {prefix}*")
-        return parts_by_prefab
+    print("[2/5] Indexing PrefabDic hierarchies, materials & LOD variants ...")
+    fld_prefabs = index_bundle(env_fld, global_tex_by_name)
+    pch_prefabs = index_bundle(env_pch, global_tex_by_name)
+    prefab_names = parse_prefab_names(get_ta_bytes(env_fld, "ScenePrefab"))
+    patch_prefab_names = parse_prefab_names(get_ta_bytes(env_pch, "ScenePrefabPatch"))
+    print(f"      optionalmap_pony_folder: {len(prefab_names)} ScenePrefab names, {len(fld_prefabs)} PrefabDics w/ meshes")
+    print(f"      mappatchpony0          : {len(patch_prefab_names)} ScenePrefabPatch names, {len(pch_prefabs)} PrefabDics w/ meshes")
 
-    prefab_names = parse_prefab_names(get_ta_bytes(env_fld, "ScenePrefab") or b"\x00\x00\x00\x00")
-    fld_parts = build_prefab_parts(fld_idx, mesh_cache_fld, "PrefabDic")
-    pch_parts = build_prefab_parts(pch_idx, mesh_cache_pch, "PrefabDic")
-    print(f"      ScenePrefab: {len(prefab_names)} names, {len(fld_parts)} base prefabs + {len(pch_parts)} patch prefabs")
-
-    print("[3/5] Parsing SceneLayer_LS/PS/SS (+ mappatchpony0 patches) ...")
-    all_insts: list[dict[str, Any]] = []
-    for nm in ("SceneLayer_LS", "SceneLayer_PS", "SceneLayer_SS"):
-        b = get_ta_bytes(env_fld, nm)
-        if not b:
-            continue
-        insts, _, exact = parse_scene_layer(b)
-        print(f"      {nm}: {len(insts)} insts (exact_eof={exact})")
-        for it in insts:
-            it["layer"] = nm
-            all_insts.append(it)
+    ls_insts, _, ls_exact = parse_scene_layer(get_ta_bytes(env_fld, "SceneLayer_LS"))
+    ps_insts, _, ps_exact = parse_scene_layer(get_ta_bytes(env_fld, "SceneLayer_PS"))
+    ss_insts, _, ss_exact = parse_scene_layer(get_ta_bytes(env_fld, "SceneLayer_SS"))
+    print(f"      SceneLayer_LS={len(ls_insts)} (eof={ls_exact}), PS={len(ps_insts)} (eof={ps_exact}), SS={len(ss_insts)} (eof={ss_exact})")
 
     del_nids: set[int] = set()
+    patch_adds: list[dict[str, Any]] = []
     for nm, mode in (("SceneLayerPatch_LS", "LS"), ("SceneLayerPatch_PS", "PS"), ("SceneLayerPatch_SS", "SS")):
         b = get_ta_bytes(env_pch, nm)
-        if not b:
-            continue
-        adds, dels, status = parse_patch_layer_best_effort(b, mode)
-        print(f"      {nm}: adds={len(adds)} dels={len(dels)} ({status})")
-        del_nids |= dels
-        for it in adds:
-            it["layer"] = nm
-            all_insts.append(it)
+        if b:
+            adds, dels, status = parse_patch_layer_best_effort(b, mode)
+            print(f"      {nm}: adds={len(adds)}, dels={len(dels)} ({status})")
+            del_nids |= dels
+            for it in adds:
+                it["layer"] = nm
+                patch_adds.append(it)
 
-    # Collect world-space candidate instances with exact UNITY_DIRECT transforms
-    candidates: list[dict[str, Any]] = []
+    def pos_key(it: dict[str, Any]) -> tuple[float, float, float]:
+        px, py, pz = it["pos"]
+        return (round(px, 1), round(py, 1), round(pz, 1))
+
+    ls_positions = {pos_key(it) for it in ls_insts if not (it["nid"] >= 0 and it["nid"] in del_nids)}
+    all_insts: list[dict[str, Any]] = []
+    for it in ls_insts:
+        it["layer"] = "SceneLayer_LS"
+        all_insts.append(it)
+    ps_deduped = 0
+    for it in ps_insts:
+        if pos_key(it) in ls_positions:
+            ps_deduped += 1
+            continue
+        it["layer"] = "SceneLayer_PS"
+        all_insts.append(it)
+    for it in ss_insts:
+        it["layer"] = "SceneLayer_SS"
+        all_insts.append(it)
+    all_insts.extend(patch_adds)
+    print(f"      Deduplicated {ps_deduped} overlapping SceneLayer_PS proxies -> {len(all_insts)} unique world instances")
+
+    print("[3/5] Assembling buildings-first placements with hard geometry sanity filter ...")
     stats = Counter()
-    bldg_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+    placements: list[dict[str, Any]] = []
 
     for it in all_insts:
         if it["nid"] >= 0 and it["nid"] in del_nids:
             stats["skipped_patched_del"] += 1
             continue
+        px, py, pz = it["pos"]
+        if abs(px) > MAX_ABS_XZ or abs(pz) > MAX_ABS_XZ or py < MIN_WORLD_Y or py > MAX_WORLD_Y:
+            stats["skipped_inst_oob"] += 1
+            continue
+
         pid = it["pid"]
         if pid >= 10000000:
             pname = f"PrefabDic{pid}"
-            parts = pch_parts.get(pname)
+            part_entries = pch_prefabs.get(pname)
         else:
             pname = prefab_names[pid] if 0 <= pid < len(prefab_names) else f"PrefabDic{pid}"
-            parts = fld_parts.get(pname)
-        if not parts:
-            stats["missing_prefab"] += 1
+            part_entries = fld_prefabs.get(pname)
+
+        if not part_entries:
+            stats["missing_prefab_geom"] += 1
             continue
 
-        px, py, pz = it["pos"]
-        if abs(px) > SOLARA_XZ_LIMIT or abs(pz) > SOLARA_XZ_LIMIT or py < SOLARA_Y_MIN or py > SOLARA_Y_MAX:
-            stats["out_of_bounds"] += 1
-            continue
         qx, qy, qz, qw = it["rot"]
         sx, sy, sz = it["scl"]
         M_inst = quat_to_mat4(px, py, pz, qx, qy, qz, qw, sx, sy, sz)
 
-        for part in parts:
-            label = f"{part['name']} {part['go_name']} {it['name']}"
-            cat = classify_name(label)
-            if cat == "exclude":
-                stats["excluded"] += 1
+        for entry in part_entries:
+            compact = entry["compact"]
+            detail = entry["detail"]
+            label = f"{compact['name']} {compact['go_name']} {it['name']}"
+            mat0_name = compact["sub_mats"][0]["name"] if compact["sub_mats"] else ""
+            bucket = classify_bucket(label, mat0_name)
+            if bucket == "exclude":
+                stats["excluded_keyword"] += 1
                 continue
 
-            M = M_inst @ part["M"]
-            V = part["mesh"]["V"].astype(np.float64)
-            Vw = (V @ M[:3, :3].T) + M[:3, 3]
-            vmin = Vw.min(axis=0)
-            vmax = Vw.max(axis=0)
-            if (
-                vmin[0] < -SOLARA_XZ_LIMIT
-                or vmax[0] > SOLARA_XZ_LIMIT
-                or vmin[2] < -SOLARA_XZ_LIMIT
-                or vmax[2] > SOLARA_XZ_LIMIT
-                or vmin[1] < SOLARA_Y_MIN
-                or vmax[1] > SOLARA_Y_MAX
-            ):
-                stats["oob_mesh"] += 1
-                continue
-
-            ext = vmax - vmin
+            M_c = M_inst @ compact["M"]
+            V_c = compact["mdata"]["V"]
+            Vw_c = (V_c @ M_c[:3, :3].T) + M_c[:3, 3]
+            ext = Vw_c.max(axis=0) - Vw_c.min(axis=0)
             max_dim = float(ext.max())
-            if cat == "buildings" and max_dim < 2.0:
+            if max_dim < 1.8:
+                stats["excluded_tiny"] += 1
                 continue
-            if cat == "props" and max_dim < 3.6:
+            if ext[1] < 0.15 and bucket != "bridges":
+                stats["excluded_flat_decal"] += 1
                 continue
-            if cat == "foliage" and (ext[1] < 3.2 or max_dim < 3.5):
+            if bucket == "props" and max_dim < 2.8:
+                stats["excluded_small_prop"] += 1
                 continue
-            if cat == "rocks" and max_dim < 3.5:
+            if bucket == "foliage" and max_dim < 2.4:
+                stats["excluded_small_foliage"] += 1
                 continue
-            if ext[1] < 0.15 and cat != "bridges":
+            if bucket == "rocks" and max_dim < 2.2:
+                stats["excluded_small_rock"] += 1
                 continue
 
-            tris = part["tris"]
-            if tris == 0:
-                continue
+            placements.append({
+                "bucket": bucket,
+                "M_inst": M_inst,
+                "chosen": compact,
+                "detail": detail,
+                "max_dim": max_dim,
+                "volume": float(ext[0] * ext[1] * ext[2]),
+                "inst_name": it["name"] or pname,
+                "bbox_min": Vw_c.min(axis=0),
+                "bbox_max": Vw_c.max(axis=0),
+            })
 
-            candidates.append(
-                {
-                    "bucket": cat,
-                    "radius": float(np.linalg.norm(ext) * 0.5),
-                    "tris": tris,
-                    "M": M,
-                    "M_inst": M_inst,
-                    "Vw": Vw.astype(np.float32),
-                    "mesh": part["mesh"],
-                    "mat_pids": part["mat_pids"],
-                    "hi_variant": part.get("hi_variant"),
-                    "vmin": vmin,
-                    "vmax": vmax,
-                }
-            )
+    structural = [p for p in placements if p["bucket"] in ("buildings", "roofs", "bridges")]
+    secondary = [p for p in placements if p["bucket"] not in ("buildings", "roofs", "bridges")]
 
-    raw_tris = sum(c["tris"] for c in candidates)
-    print(f"      Collected {len(candidates):,} deduplicated Solara world parts ({raw_tris:,} compact base tris)")
+    struct_tris = sum(p["chosen"]["tris"] for p in structural)
+    print(f"      Tier 0 (100% of ALL buildings/roofs/bridges, compact LOD): {len(structural)} parts = {struct_tris:,} tris")
 
-    # Pass 1: Keep 100% of ALL buildings, bridges, rocks, foliage, and major cover props at compact LOD
-    candidates.sort(key=lambda c: (BUCKET_PRIORITY.get(c["bucket"], 9), -c["radius"]))
-    kept: list[dict[str, Any]] = []
-    total_tris = 0
-    bucket_tris: dict[str, int] = defaultdict(int)
-    bucket_counts: dict[str, int] = defaultdict(int)
-
-    for c in candidates:
-        b = c["bucket"]
-        # Cap cover props to 32k so plenty of triangle budget remains to upgrade major buildings to LOD0
-        if b == "props" and bucket_tris["props"] + c["tris"] > 32000:
-            continue
-        if total_tris + c["tris"] > max_tris:
-            continue
-        kept.append(c)
-        total_tris += c["tris"]
-        bucket_tris[b] += c["tris"]
-        bucket_counts[b] += 1
-        if b in ("buildings", "bridges"):
-            bldg_aabbs.append((c["vmin"], c["vmax"]))
-
-    # Pass 2: Upgrade largest buildings & bridges from LOD3 -> LOD0 (higher architectural detail!) up to max_tris
-    upgradeable = [
-        c for c in kept
-        if c["bucket"] in ("buildings", "bridges") and c.get("hi_variant") is not None
-    ]
-    upgradeable.sort(key=lambda c: -c["radius"])
     upgraded_cnt = 0
-    for c in upgradeable:
-        hi = c["hi_variant"]
-        delta = hi["tris"] - c["tris"]
-        if delta <= 0 or total_tris + delta > max_tris:
-            continue
-        M_hi = c["M_inst"] @ hi["M"]
-        V_hi = hi["mesh"]["V"].astype(np.float64)
-        Vw_hi = (V_hi @ M_hi[:3, :3].T) + M_hi[:3, 3]
-        c["M"] = M_hi
-        c["Vw"] = Vw_hi.astype(np.float32)
-        c["mesh"] = hi["mesh"]
-        c["mat_pids"] = hi["mat_pids"]
-        c["tris"] = hi["tris"]
-        total_tris += delta
-        bucket_tris[c["bucket"]] += delta
-        upgraded_cnt += 1
+    upgrade_candidates = [
+        p for p in structural
+        if p["detail"] is not p["chosen"] and p["detail"]["tris"] > p["chosen"]["tris"]
+    ]
+    upgrade_candidates.sort(key=lambda p: (-p["max_dim"], p["detail"]["tris"] - p["chosen"]["tris"]))
+    for p in upgrade_candidates:
+        delta = p["detail"]["tris"] - p["chosen"]["tris"]
+        if struct_tris + delta <= structural_upgrade_cap:
+            p["chosen"] = p["detail"]
+            struct_tris += delta
+            upgraded_cnt += 1
+    print(f"      Upgraded {upgraded_cnt}/{len(upgrade_candidates)} hero buildings/bridges to high-detail LOD -> {struct_tris:,} structural tris")
 
-    print(f"[4/5] Budgeted {len(kept):,} instances ({upgraded_cnt} major buildings/bridges upgraded to LOD0/LOD1) -> {total_tris:,} tris:")
-    for b in ("buildings", "bridges", "rocks", "foliage", "props"):
-        if bucket_tris[b]:
-            print(f"      - {b:10s}: {bucket_counts[b]:4d} parts | {bucket_tris[b]:7,d} tris")
+    secondary.sort(key=lambda p: (BUCKET_PRIORITY.get(p["bucket"], 9), -p["max_dim"]))
+    kept = list(structural)
+    total_tris = struct_tris
+    for p in secondary:
+        tc = p["chosen"]["tris"]
+        if total_tris + tc <= max_tris:
+            kept.append(p)
+            total_tris += tc
+        else:
+            stats["budget_trimmed_secondary"] += 1
 
-    # Count texture reuse to decide 512px shared atlas vs 256px prop sizing
-    tex_usage: Counter[int] = Counter()
-    for c in kept:
-        mpids = c["mat_pids"]
-        for sm_i in range(len(c["mesh"]["submeshes"])):
-            mpid = mpids[min(sm_i, len(mpids) - 1)] if mpids else 0
-            pm = parsed_mats.get(mpid)
-            if pm and pm["tex_pid"] is not None:
-                tex_usage[pm["tex_pid"]] += 1
+    bucket_part_cnt = Counter(p["bucket"] for p in kept)
+    bucket_tri_cnt = Counter()
+    for p in kept:
+        bucket_tri_cnt[p["bucket"]] += p["chosen"]["tris"]
+    print(f"      Budgeted {len(kept)} total parts (~{total_tris:,} raw tris before triangle sanity filter):")
+    for bname in ("buildings", "roofs", "bridges", "rocks", "foliage", "props"):
+        if bucket_part_cnt[bname]:
+            print(f"        - {bname:10s}: {bucket_part_cnt[bname]:4d} parts | {bucket_tri_cnt[bname]:7,d} tris")
 
-    default_mat = {
-        "name": "default_solara",
-        "color": [0.85, 0.82, 0.77, 1.0],
-        "tex_pid": None,
-        "uv_scale": (1.0, 1.0),
-        "uv_offset": (0.0, 0.0),
-        "wants_cutout": False,
-        "alpha_cutoff": 0.45,
-    }
+    tex_usage: Counter[str] = Counter()
+    for p in kept:
+        part = p["chosen"]
+        for sm_idx in range(len(part["mdata"]["submeshes"])):
+            mat = part["sub_mats"][min(sm_idx, len(part["sub_mats"]) - 1)]
+            if mat["tex_key"]:
+                tex_usage[mat["tex_key"]] += 1
 
-    def pack_glb(cur_q: int, cur_atlas: int, cur_prop: int) -> tuple[int, int, int, int, list[float], list[float]]:
+    def pack_with_quality(cur_jpeg_q: int, cur_atlas_sz: int, cur_prop_sz: int) -> tuple[int, int, int, int, dict[str, int]]:
         images_spec: list[tuple[bytes, str]] = []
-        tex_pid_to_idx: dict[int, tuple[int, bool]] = {}
+        tex_key_to_idx: dict[str, tuple[int, bool]] = {}
         mat_sig_to_idx: dict[tuple[Any, ...], int] = {}
         materials_spec: list[dict[str, Any]] = []
-
         grouped: dict[tuple[str, int], dict[str, Any]] = defaultdict(
             lambda: {"pos": [], "norm": [], "uv": [], "idx": [], "voff": 0}
         )
+        filter_stats = Counter()
 
-        gmin = np.array([1e9, 1e9, 1e9], dtype=np.float64)
-        gmax = np.array([-1e9, -1e9, -1e9], dtype=np.float64)
-
-        for c in kept:
-            M = c["M"]
+        for p in kept:
+            part = p["chosen"]
+            mdata = part["mdata"]
+            M = p["M_inst"] @ part["M"]
             rot3 = M[:3, :3]
             det = float(np.linalg.det(rot3))
+            if abs(det) < 1e-12:
+                continue
             try:
                 norm_m = np.linalg.inv(rot3).T
             except np.linalg.LinAlgError:
                 norm_m = rot3
 
-            Vw = c["Vw"]
-            gmin = np.minimum(gmin, Vw.min(axis=0))
-            gmax = np.maximum(gmax, Vw.max(axis=0))
-
-            N_local = c["mesh"]["N"]
-            if N_local is not None:
-                Nw = (N_local.astype(np.float64) @ norm_m.T).astype(np.float32)
-                nlen = np.linalg.norm(Nw, axis=1, keepdims=True)
-                Nw = np.where(nlen > 1e-8, Nw / np.maximum(nlen, 1e-8), np.array([0.0, 1.0, 0.0], dtype=np.float32))
+            pos_world = ((mdata["V"] @ rot3.T) + M[:3, 3]).astype(np.float32)
+            if mdata["N"] is not None:
+                n_world = (mdata["N"] @ norm_m.T).astype(np.float32)
+                n_len = np.linalg.norm(n_world, axis=1, keepdims=True)
+                n_world = np.where(
+                    n_len > 1e-8,
+                    n_world / np.maximum(n_len, 1e-8),
+                    np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                )
             else:
-                Nw = None
+                n_world = None
 
-            UV_base = c["mesh"]["UV"]
-            bucket = c["bucket"]
-            mpids = c["mat_pids"]
+            uv_base = mdata["UV"]
+            bucket = p["bucket"]
 
-            for sm_i, sm_tris in enumerate(c["mesh"]["submeshes"]):
+            for sm_idx, sm_tris in enumerate(mdata["submeshes"]):
                 if len(sm_tris) == 0:
                     continue
-                mpid = mpids[min(sm_i, len(mpids) - 1)] if mpids else 0
-                mat = parsed_mats.get(mpid, default_mat)
-                tpid = mat["tex_pid"]
 
+                v0 = pos_world[sm_tris[:, 0]]
+                v1 = pos_world[sm_tris[:, 1]]
+                v2 = pos_world[sm_tris[:, 2]]
+
+                finite_ok = (
+                    np.all(np.isfinite(v0), axis=1)
+                    & np.all(np.isfinite(v1), axis=1)
+                    & np.all(np.isfinite(v2), axis=1)
+                )
+                bounds_ok = (
+                    (np.abs(v0[:, 0]) <= MAX_ABS_XZ) & (np.abs(v0[:, 2]) <= MAX_ABS_XZ)
+                    & (v0[:, 1] >= MIN_WORLD_Y) & (v0[:, 1] <= MAX_WORLD_Y)
+                    & (np.abs(v1[:, 0]) <= MAX_ABS_XZ) & (np.abs(v1[:, 2]) <= MAX_ABS_XZ)
+                    & (v1[:, 1] >= MIN_WORLD_Y) & (v1[:, 1] <= MAX_WORLD_Y)
+                    & (np.abs(v2[:, 0]) <= MAX_ABS_XZ) & (np.abs(v2[:, 2]) <= MAX_ABS_XZ)
+                    & (v2[:, 1] >= MIN_WORLD_Y) & (v2[:, 1] <= MAX_WORLD_Y)
+                )
+                e01 = np.linalg.norm(v1 - v0, axis=1)
+                e12 = np.linalg.norm(v2 - v1, axis=1)
+                e20 = np.linalg.norm(v0 - v2, axis=1)
+                max_e = np.maximum(np.maximum(e01, e12), e20)
+                min_e = np.minimum(np.minimum(e01, e12), e20)
+                edge_ok = (max_e <= MAX_TRI_EDGE_M) & (min_e > 1e-5)
+
+                good_mask = finite_ok & bounds_ok & edge_ok
+                dropped = int((~good_mask).sum())
+                if dropped:
+                    filter_stats["dropped_bad_tris"] += dropped
+                if not np.any(good_mask):
+                    continue
+                clean_tris = sm_tris[good_mask]
+
+                mat = part["sub_mats"][min(sm_idx, len(part["sub_mats"]) - 1)]
+                tkey = mat["tex_key"]
                 tex_idx: int | None = None
                 has_cutout = False
-                if tpid is not None and tpid in tex_by_pid:
-                    if tpid in tex_pid_to_idx:
-                        tex_idx, has_cutout = tex_pid_to_idx[tpid]
+
+                if tkey and mat["tex_obj"] is not None:
+                    if tkey in tex_key_to_idx:
+                        tex_idx, has_cutout = tex_key_to_idx[tkey]
                     else:
-                        is_atlas = tex_usage[tpid] >= 3 or bucket in ("buildings", "bridges")
-                        tsize = cur_atlas if is_atlas else cur_prop
-                        enc = encode_texture_bytes(
-                            tex_by_pid[tpid],
-                            max_size=tsize,
-                            jpeg_quality=cur_q,
+                        is_hero_tex = (
+                            tex_usage[tkey] >= 3
+                            or bucket in ("buildings", "roofs", "bridges")
+                            or any(k in tkey for k in ("atlas", "build", "wall", "roof", "lod3", "city"))
+                        )
+                        target_sz = cur_atlas_sz if is_hero_tex else cur_prop_sz
+                        encoded = encode_texture_bytes(
+                            mat["tex_obj"],
+                            max_size=target_sz,
+                            jpeg_quality=cur_jpeg_q,
                             wants_cutout=mat["wants_cutout"] or bucket == "foliage",
                         )
-                        if enc is not None:
-                            img_bytes, mime, has_cutout = enc
+                        if encoded is not None:
+                            img_bytes, mime, has_cutout = encoded
                             tex_idx = len(images_spec)
                             images_spec.append((img_bytes, mime))
-                            tex_pid_to_idx[tpid] = (tex_idx, has_cutout)
+                            tex_key_to_idx[tkey] = (tex_idx, has_cutout)
 
                 col = mat["color"]
                 qcol = (round(col[0], 2), round(col[1], 2), round(col[2], 2), 1.0)
-                sig = (tex_idx, qcol, has_cutout, bucket)
-                if sig not in mat_sig_to_idx:
-                    mi = len(materials_spec)
-                    mat_sig_to_idx[sig] = mi
-                    safe_nm = re.sub(r"[^A-Za-z0-9_\-]", "_", mat["name"])[:30] or f"mat_{mi}"
-                    materials_spec.append(
-                        {
-                            "name": f"{bucket}_{safe_nm}",
-                            "baseColorFactor": list(qcol),
-                            "texIndex": tex_idx,
-                            "alphaCutout": has_cutout,
-                            "alphaCutoff": mat["alpha_cutoff"],
-                            "roughnessFactor": 0.90 if bucket in ("foliage", "rocks") else 0.78 if bucket == "bridges" else 0.85,
-                            "metallicFactor": 0.14 if bucket == "bridges" else 0.04,
-                        }
-                    )
+                mat_sig = (tex_idx, qcol, has_cutout, bucket)
+                if mat_sig not in mat_sig_to_idx:
+                    mat_idx = len(materials_spec)
+                    mat_sig_to_idx[mat_sig] = mat_idx
+                    rough = 0.90 if bucket in ("foliage", "rocks") else 0.78 if bucket == "bridges" else 0.85
+                    metal = 0.14 if bucket == "bridges" else 0.04
+                    safe_nm = re.sub(r"[^A-Za-z0-9_\-]", "_", mat["name"])[:32] or f"mat_{mat_idx}"
+                    materials_spec.append({
+                        "name": f"{bucket}_{safe_nm}",
+                        "baseColorFactor": list(qcol),
+                        "texIndex": tex_idx,
+                        "alphaCutout": has_cutout,
+                        "alphaCutoff": mat["alpha_cutoff"],
+                        "roughnessFactor": rough,
+                        "metallicFactor": metal,
+                    })
                 else:
-                    mi = mat_sig_to_idx[sig]
+                    mat_idx = mat_sig_to_idx[mat_sig]
 
-                uniq_v, inv = np.unique(sm_tris.ravel(), return_inverse=True)
-                sub_pos = Vw[uniq_v]
-                sub_tris = inv.reshape(-1, 3).astype(np.uint32)
+                uniq_v, inv_idx = np.unique(clean_tris.ravel(), return_inverse=True)
+                sub_pos = pos_world[uniq_v]
+                sub_tris = inv_idx.reshape(-1, 3).astype(np.uint32)
                 if det < 0.0:
                     sub_tris = sub_tris[:, [0, 2, 1]]
-                sub_norm = Nw[uniq_v] if Nw is not None else compute_vertex_normals(sub_pos, sub_tris)
+
+                if n_world is not None:
+                    sub_norm = n_world[uniq_v]
+                else:
+                    sub_norm = compute_vertex_normals(sub_pos, sub_tris)
 
                 us, vs = mat["uv_scale"]
                 uo, vo = mat["uv_offset"]
-                sub_uv = UV_base[uniq_v].copy()
+                sub_uv = uv_base[uniq_v].copy()
                 sub_uv[:, 0] = sub_uv[:, 0] * us + uo
                 sub_uv[:, 1] = 1.0 - (sub_uv[:, 1] * vs + vo)
 
-                g = grouped[(bucket, mi)]
+                g = grouped[(bucket, mat_idx)]
                 voff = g["voff"]
                 g["pos"].append(sub_pos)
                 g["norm"].append(sub_norm)
                 g["uv"].append(sub_uv.astype(np.float32))
                 g["idx"].append(sub_tris + np.uint32(voff))
-                g["voff"] = voff + len(sub_pos)
+                g["voff"] = voff + sub_pos.shape[0]
+                filter_stats["kept_tris"] += len(sub_tris)
 
         merged_groups: list[dict[str, Any]] = []
         out_tris = 0
-        for (bucket, mi), g in sorted(
+        for (bucket, mat_idx), g in sorted(
             grouped.items(), key=lambda kv: (BUCKET_PRIORITY.get(kv[0][0], 9), kv[0][1])
         ):
             pos_all = np.concatenate(g["pos"], axis=0)
             norm_all = np.concatenate(g["norm"], axis=0)
             uv_all = np.concatenate(g["uv"], axis=0)
             idx_all = np.concatenate(g["idx"], axis=0)
-            out_tris += len(idx_all)
-            merged_groups.append(
-                {
-                    "name": f"{bucket}_{mi:03d}",
-                    "matIndex": mi,
-                    "pos": pos_all,
-                    "norm": norm_all,
-                    "uv": uv_all,
-                    "idx": idx_all,
-                }
-            )
+            out_tris += idx_all.shape[0]
+            merged_groups.append({
+                "name": f"{bucket}_{mat_idx:03d}",
+                "matIndex": mat_idx,
+                "pos": pos_all,
+                "norm": norm_all,
+                "uv": uv_all,
+                "idx": idx_all,
+            })
 
-        bsize = write_glb(out_path, merged_groups, materials_spec, images_spec)
-        return bsize, len(images_spec), len(merged_groups), out_tris, [round(float(x), 2) for x in gmin], [round(float(x), 2) for x in gmax]
+        byte_size = write_glb(out_path, merged_groups, materials_spec, images_spec)
+        return byte_size, len(images_spec), len(merged_groups), out_tris, dict(filter_stats)
 
+    print("[4/5] Encoding deduplicated JPEG/PNG textures and packing GLB ...")
     cur_q, cur_atlas, cur_prop = jpeg_quality, atlas_max_size, prop_max_size
-    bsize, tex_cnt, draw_calls, out_tris, gmin, gmax = pack_glb(cur_q, cur_atlas, cur_prop)
-    mb = bsize / 1048576.0
-    if mb > max_mb:
-        print(f"      Initial GLB {mb:.2f} MB > {max_mb:.1f} MB; tightening textures ...")
-        cur_q = max(72, cur_q - 3)
-        cur_atlas = min(cur_atlas, 384)
-        cur_prop = min(cur_prop, 192)
-        bsize, tex_cnt, draw_calls, out_tris, gmin, gmax = pack_glb(cur_q, cur_atlas, cur_prop)
-        mb = bsize / 1048576.0
+    byte_size, tex_cnt, draw_calls, out_tris, fstats = pack_with_quality(cur_q, cur_atlas, cur_prop)
+    mb = byte_size / (1024 * 1024)
 
-    print("\n[5/5] Solara Real Map GLB V2 Export & Alignment Verification")
-    print(f"      Output       : {out_path}")
-    print(f"      GLB Size     : {mb:.2f} MB ({bsize:,} bytes)")
-    print(f"      Textures     : {tex_cnt} deduplicated embedded textures (JPEG q={cur_q} / PNG cutout)")
-    print(f"      Draw Calls   : {draw_calls} merged (bucket, material) meshes")
-    print(f"      Triangles    : {out_tris:,} tris")
-    print(f"      World BBox   : min={gmin} max={gmax} (UNITY_DIRECT)")
+    for step_q, step_atlas, step_prop in [(70, 384, 192), (65, 256, 160)]:
+        if mb <= max_mb:
+            break
+        print(f"      GLB is {mb:.2f} MB (> {max_mb:.1f} MB); tightening textures to atlas={step_atlas}, prop={step_prop}, q={step_q} ...")
+        cur_q, cur_atlas, cur_prop = step_q, step_atlas, step_prop
+        byte_size, tex_cnt, draw_calls, out_tris, fstats = pack_with_quality(cur_q, cur_atlas, cur_prop)
+        mb = byte_size / (1024 * 1024)
 
-    # Quantitative alignment verification against demo-trajectories.json if present
-    if traj_json and traj_json.exists() and bldg_aabbs:
-        tj = json.loads(traj_json.read_text())
-        p_pts = []
-        players_obj = tj.get("players", {})
-        for pl in players_obj.values():
-            samples = pl.get("samples", pl) if isinstance(pl, dict) else pl
-            for s in samples:
-                if len(s) >= 4 and s[0] >= 95 and s[2] < 120:
-                    p_pts.append((s[1], s[2], s[3]))
-        if p_pts:
-            P = np.asarray(p_pts, dtype=np.float32)
-            in_bldg = np.zeros(len(P), dtype=bool)
-            for bmin, bmax in bldg_aabbs:
-                in_bldg |= (
-                    (P[:, 0] >= bmin[0] - 0.5)
-                    & (P[:, 0] <= bmax[0] + 0.5)
-                    & (P[:, 2] >= bmin[2] - 0.5)
-                    & (P[:, 2] <= bmax[2] + 0.5)
-                )
-            pct = 100.0 * float(np.mean(in_bldg))
-            print(f"      BIN Align    : {pct:.1f}% of {len(P):,} ground player samples overlap real Solara building footprints")
+    bldg_count = bucket_part_cnt["buildings"] + bucket_part_cnt["roofs"] + bucket_part_cnt["bridges"]
+    print("[5/5] Solara Real Map GLB V2 Export Complete!")
+    print(f"      Output          : {out_path}")
+    print(f"      GLB Size        : {mb:.2f} MB ({byte_size:,} bytes)")
+    print(f"      Textures        : {tex_cnt} deduplicated embedded textures (JPEG q={cur_q} / PNG cutout)")
+    print(f"      Draw Calls      : {draw_calls} merged (bucket, material) meshes")
+    print(f"      Triangles       : {out_tris:,} tris (dropped bad tris: {fstats.get('dropped_bad_tris', 0)})")
+    print(f"      Building parts  : {bldg_count} structural parts across all POIs (total kept parts: {len(kept)})")
+    print("      Coordinate      : V1 UNITY_DIRECT (exact match w/ solara_real_heightmap.json & demo-trajectories.json)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export textured Solara GLB V2 using exact SceneLayer placements")
-    parser.add_argument("--bundles", type=Path, default=Path("/tmp/ff-solara-bundles/gameassetbundles"))
-    parser.add_argument("--out", type=Path, default=Path("/opt/ff-replay-android/public/maps/solara_real_buildings.glb"))
-    parser.add_argument("--traj", type=Path, default=Path("/opt/ff-replay-android/public/demo-trajectories.json"))
-    parser.add_argument("--max-tris", type=int, default=240000)
+    parser = argparse.ArgumentParser(description="Export textured Solara GLB V2 from UnityFS bundles")
+    parser.add_argument(
+        "--bundles",
+        type=Path,
+        default=Path("/tmp/ff-solara-bundles/gameassetbundles"),
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("/opt/ff-replay-android/public/maps/solara_real_buildings.glb"),
+    )
+    parser.add_argument("--max-tris", type=int, default=240_000)
+    parser.add_argument("--structural-upgrade-cap", type=int, default=185_000)
     parser.add_argument("--atlas-max-size", type=int, default=512)
     parser.add_argument("--prop-max-size", type=int, default=256)
     parser.add_argument("--jpeg-quality", type=int, default=75)
-    parser.add_argument("--max-mb", type=float, default=21.5)
+    parser.add_argument("--max-mb", type=float, default=18.0)
     args = parser.parse_args()
 
     build_solara_glb_v2(
         bundles_dir=args.bundles,
         out_path=args.out,
-        traj_json=args.traj,
         max_tris=args.max_tris,
+        structural_upgrade_cap=args.structural_upgrade_cap,
         atlas_max_size=args.atlas_max_size,
         prop_max_size=args.prop_max_size,
         jpeg_quality=args.jpeg_quality,

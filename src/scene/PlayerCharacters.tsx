@@ -118,10 +118,7 @@ export function resolveGroundedFootSceneY(
   const heightAboveTerrainM =
     terrainWorldY !== null ? Math.max(0, rawFootWorldY - terrainWorldY) : 0
 
-  const footSceneY = Math.max(
-    0.02,
-    (footWorldY - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET,
-  )
+  const footSceneY = (footWorldY - bounds.baseY) * bounds.scaleY + TERRAIN_Y_OFFSET
   return { footSceneY, heightAboveTerrainM }
 }
 
@@ -205,43 +202,43 @@ function buildSculptedTorsoGeometry(): THREE.BufferGeometry {
   const chest = new THREE.CylinderGeometry(0.148, 0.114, 0.30, 10)
   chest.scale(1.06, 1.0, 0.74)
   chest.translate(0, 0.02, 0)
-  parts.push({ geom: chest, color: '#3b433b' }) // matte olive-charcoal combat shirt
+  parts.push({ geom: chest, color: '#a89f84' }) // sunlit tactical khaki combat shirt
 
   // Pelvis / tactical utility belt
   const pelvis = new THREE.CylinderGeometry(0.118, 0.112, 0.10, 10)
   pelvis.scale(1.06, 1.0, 0.78)
   pelvis.translate(0, -0.15, 0)
-  parts.push({ geom: pelvis, color: '#272c30' }) // dark tactical belt/hips
+  parts.push({ geom: pelvis, color: '#5d6773' }) // tactical slate belt/hips
 
   // Armored chest vest shell (curved tapered ballistic plate carrier)
   const vest = new THREE.CylinderGeometry(0.156, 0.132, 0.22, 10)
   vest.scale(1.04, 1.0, 0.80)
   vest.translate(0, 0.03, 0.005)
-  parts.push({ geom: vest, color: '#2d342e' }) // armored dark olive-slate vest
+  parts.push({ geom: vest, color: '#6b7b6e' }) // sunlit sage-slate plate carrier
 
   // Front chest tactical mag pouches (3 subtle beveled pods)
   for (const px of [-0.068, 0, 0.068]) {
     const pouch = new THREE.CapsuleGeometry(0.024, 0.04, 4, 6)
     pouch.scale(1.0, 1.0, 0.65)
     pouch.translate(px, -0.025, 0.125)
-    parts.push({ geom: pouch, color: '#222723' })
+    parts.push({ geom: pouch, color: '#867d65' })
   }
 
   // Collar / neck guard
   const collar = new THREE.CylinderGeometry(0.068, 0.088, 0.055, 8)
   collar.translate(0, 0.185, 0)
-  parts.push({ geom: collar, color: '#303631' })
+  parts.push({ geom: collar, color: '#7a8378' })
 
   // Compact tactical backpack on upper back
   const packMain = new THREE.CapsuleGeometry(0.088, 0.12, 4, 8)
   packMain.scale(1.18, 1.0, 0.62)
   packMain.translate(0, 0.04, -0.148)
-  parts.push({ geom: packMain, color: '#464137' }) // rugged coyote-olive pack
+  parts.push({ geom: packMain, color: '#b49e7b' }) // sunlit coyote-khaki pack
 
   const packTop = new THREE.CylinderGeometry(0.044, 0.044, 0.16, 8)
   packTop.rotateZ(Math.PI / 2)
   packTop.translate(0, 0.15, -0.14)
-  parts.push({ geom: packTop, color: '#38342d' }) // bedroll / top strap
+  parts.push({ geom: packTop, color: '#8a7a62' }) // tactical bedroll / top strap
 
   return mergeColoredParts(parts)
 }
@@ -253,29 +250,29 @@ function buildSculptedHeadGeometry(): THREE.BufferGeometry {
   // Neck
   const neck = new THREE.CylinderGeometry(0.048, 0.056, 0.065, 8)
   neck.translate(0, -0.075, 0)
-  parts.push({ geom: neck, color: '#cfa07e' })
+  parts.push({ geom: neck, color: '#e2b793' })
 
   // Rounded human head / jawline
   const head = new THREE.SphereGeometry(0.088, 10, 8)
   head.scale(0.92, 1.06, 0.96)
   head.translate(0, 0.005, 0.004)
-  parts.push({ geom: head, color: '#d8aa86' }) // natural skin tone
+  parts.push({ geom: head, color: '#ecc29e' }) // sunlit natural skin tone
 
   // Tactical ballistic helmet dome
   const helmet = new THREE.SphereGeometry(0.104, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.60)
   helmet.scale(0.98, 0.96, 1.04)
   helmet.translate(0, 0.022, -0.004)
-  parts.push({ geom: helmet, color: '#2b322e' }) // matte charcoal-olive helmet
+  parts.push({ geom: helmet, color: '#707e8a' }) // light tactical slate-steel helmet
 
   // Helmet rear nape rim & ear coverage
   const nape = new THREE.CylinderGeometry(0.101, 0.106, 0.048, 10, 1, false, Math.PI * 0.62, Math.PI * 0.76)
   nape.translate(0, -0.004, -0.006)
-  parts.push({ geom: nape, color: '#242a27' })
+  parts.push({ geom: nape, color: '#5c6874' })
 
   // Tinted tactical visor / goggles band across eyes
   const visor = new THREE.CylinderGeometry(0.094, 0.094, 0.036, 10, 1, false, -Math.PI * 0.34, Math.PI * 0.68)
   visor.translate(0, 0.015, 0.008)
-  parts.push({ geom: visor, color: '#141c24' })
+  parts.push({ geom: visor, color: '#2a3d4f' })
 
   return mergeColoredParts(parts)
 }
@@ -287,23 +284,23 @@ function buildSculptedHeadGeometry(): THREE.BufferGeometry {
 function buildSquadAccentGeometry(): THREE.BufferGeometry {
   const parts: ColoredPart[] = []
 
-  // Left & right vest shoulder armor patches
-  for (const sx of [-0.158, 0.158]) {
-    const pad = new THREE.CapsuleGeometry(0.034, 0.045, 4, 6)
-    pad.scale(0.65, 1.0, 1.15)
-    pad.translate(sx, 0.135, 0.0)
+  // Left & right vest shoulder armor patches (clear squad readability at mid/long range)
+  for (const sx of [-0.162, 0.162]) {
+    const pad = new THREE.CapsuleGeometry(0.044, 0.058, 4, 6)
+    pad.scale(0.75, 1.0, 1.2)
+    pad.translate(sx, 0.138, 0.0)
     parts.push({ geom: pad, color: '#ffffff' })
   }
 
-  // Thin tactical center stripe along top of helmet (local to torso center y=0.65 -> head at +0.26)
-  const helmetStripe = new THREE.CapsuleGeometry(0.016, 0.105, 4, 6)
+  // Crisp tactical squad stripe + band on helmet (local to torso center y=0.65 -> head at +0.26)
+  const helmetStripe = new THREE.CapsuleGeometry(0.024, 0.125, 4, 6)
   helmetStripe.rotateX(Math.PI / 2)
-  helmetStripe.translate(0, 0.378, -0.002)
+  helmetStripe.translate(0, 0.382, -0.002)
   parts.push({ geom: helmetStripe, color: '#ffffff' })
 
-  // Subtle horizontal squad band on upper backpack
-  const packStrip = new THREE.BoxGeometry(0.14, 0.024, 0.02)
-  packStrip.translate(0, 0.095, -0.205)
+  // Clear horizontal squad chevron bar on upper backpack
+  const packStrip = new THREE.BoxGeometry(0.165, 0.038, 0.026)
+  packStrip.translate(0, 0.095, -0.208)
   parts.push({ geom: packStrip, color: '#ffffff' })
 
   return mergeColoredParts(parts)
@@ -316,27 +313,27 @@ function buildSculptedArmGeometry(): THREE.BufferGeometry {
   // Rounded shoulder deltoid cap
   const shoulder = new THREE.SphereGeometry(0.054, 8, 6)
   shoulder.translate(0, -0.01, 0)
-  parts.push({ geom: shoulder, color: '#3b433b' })
+  parts.push({ geom: shoulder, color: '#a89f84' })
 
   // Upper arm sleeve
   const upper = new THREE.CylinderGeometry(0.050, 0.042, 0.18, 8)
   upper.translate(0, -0.10, 0)
-  parts.push({ geom: upper, color: '#3b433b' })
+  parts.push({ geom: upper, color: '#a89f84' })
 
   // Elbow pad
   const elbow = new THREE.SphereGeometry(0.044, 7, 6)
   elbow.translate(0, -0.19, 0.006)
-  parts.push({ geom: elbow, color: '#24292e' })
+  parts.push({ geom: elbow, color: '#5c6670' })
 
   // Forearm (rolled tactical cuff / skin wrist)
   const forearm = new THREE.CylinderGeometry(0.041, 0.034, 0.15, 8)
   forearm.translate(0, -0.265, 0.012)
-  parts.push({ geom: forearm, color: '#cfa07e' })
+  parts.push({ geom: forearm, color: '#e2b793' })
 
   // Dark tactical glove hand
   const hand = new THREE.CapsuleGeometry(0.030, 0.036, 4, 6)
   hand.translate(0, -0.355, 0.016)
-  parts.push({ geom: hand, color: '#1d2126' })
+  parts.push({ geom: hand, color: '#4c545e' })
 
   return mergeColoredParts(parts)
 }
@@ -348,29 +345,29 @@ function buildSculptedLegGeometry(): THREE.BufferGeometry {
   // Thigh (dark tactical cargo trousers)
   const thigh = new THREE.CylinderGeometry(0.068, 0.052, 0.22, 8)
   thigh.translate(0, -0.11, 0)
-  parts.push({ geom: thigh, color: '#2b3036' })
+  parts.push({ geom: thigh, color: '#75808d' })
 
   // Tactical knee pad
   const knee = new THREE.SphereGeometry(0.054, 8, 6)
   knee.scale(0.95, 1.0, 1.1)
   knee.translate(0, -0.22, 0.01)
-  parts.push({ geom: knee, color: '#1c2024' })
+  parts.push({ geom: knee, color: '#515b66' })
 
   // Tapered shin
   const shin = new THREE.CylinderGeometry(0.050, 0.040, 0.19, 8)
   shin.translate(0, -0.315, -0.004)
-  parts.push({ geom: shin, color: '#272c32' })
+  parts.push({ geom: shin, color: '#6b7582' })
 
   // Combat boot ankle + rugged sole + forward toe
   const bootShaft = new THREE.CylinderGeometry(0.044, 0.046, 0.075, 8)
   bootShaft.translate(0, -0.438, 0.004)
-  parts.push({ geom: bootShaft, color: '#181b1f' })
+  parts.push({ geom: bootShaft, color: '#4c4943' })
 
   const bootFoot = new THREE.CapsuleGeometry(0.036, 0.062, 4, 6)
   bootFoot.rotateX(Math.PI / 2)
   bootFoot.scale(1.12, 0.78, 1.0)
   bootFoot.translate(0, -0.454, 0.040)
-  parts.push({ geom: bootFoot, color: '#14171a' })
+  parts.push({ geom: bootFoot, color: '#44413c' })
 
   return mergeColoredParts(parts)
 }
@@ -382,41 +379,41 @@ function buildTacticalRifleGeometry(): THREE.BufferGeometry {
   // Buttstock
   const stock = new THREE.BoxGeometry(0.036, 0.068, 0.14)
   stock.translate(0, -0.008, -0.13)
-  parts.push({ geom: stock, color: '#2b3036' })
+  parts.push({ geom: stock, color: '#67727f' })
 
   // Upper & lower receiver body
   const receiver = new THREE.BoxGeometry(0.042, 0.066, 0.21)
   receiver.translate(0, 0.008, 0.03)
-  parts.push({ geom: receiver, color: '#1d2228' })
+  parts.push({ geom: receiver, color: '#525c68' })
 
   // Pistol grip
   const grip = new THREE.BoxGeometry(0.030, 0.075, 0.036)
   grip.rotateX(0.32)
   grip.translate(0, -0.046, -0.02)
-  parts.push({ geom: grip, color: '#161a1f' })
+  parts.push({ geom: grip, color: '#464e58' })
 
   // Curved 30-round magazine
   const mag = new THREE.BoxGeometry(0.028, 0.115, 0.048)
   mag.rotateX(-0.22)
   mag.translate(0, -0.072, 0.085)
-  parts.push({ geom: mag, color: '#262b31' })
+  parts.push({ geom: mag, color: '#5a6470' })
 
   // Tactical ribbed handguard
   const handguard = new THREE.CylinderGeometry(0.025, 0.027, 0.16, 7)
   handguard.rotateX(Math.PI / 2)
   handguard.translate(0, 0.012, 0.20)
-  parts.push({ geom: handguard, color: '#2d333a' })
+  parts.push({ geom: handguard, color: '#6b7683' })
 
   // Slender gunmetal barrel + muzzle compensator
   const barrel = new THREE.CylinderGeometry(0.011, 0.013, 0.16, 6)
   barrel.rotateX(Math.PI / 2)
   barrel.translate(0, 0.015, 0.355)
-  parts.push({ geom: barrel, color: '#14181d' })
+  parts.push({ geom: barrel, color: '#48515c' })
 
   // Compact holographic optic on top rail
   const optic = new THREE.BoxGeometry(0.028, 0.034, 0.065)
   optic.translate(0, 0.054, 0.04)
-  parts.push({ geom: optic, color: '#12161b' })
+  parts.push({ geom: optic, color: '#414a54' })
 
   return mergeColoredParts(parts)
 }
@@ -639,27 +636,33 @@ export function PlayerCharacters({
   }, [geoms])
 
   const mats = useMemo(() => {
-    // Matte realistic tactical cloth/armor/skin (vertex-colored, smooth shaded)
+    // Sunlit tactical cloth/armor/skin with soft ambient bounce lift (never pitch-black silhouettes)
     const soldier = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       vertexColors: true,
-      roughness: 0.78,
+      emissive: '#474c52',
+      emissiveIntensity: 0.32,
+      roughness: 0.68,
+      metalness: 0.04,
+      flatShading: false,
+    })
+    // Crisp squad-colored accent patches (helmet stripe, shoulder pads, pack trim)
+    const accent = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      emissive: '#383838',
+      emissiveIntensity: 0.28,
+      roughness: 0.44,
       metalness: 0.08,
       flatShading: false,
     })
-    // Subtle squad-colored accent patches (helmet stripe, shoulder pads, pack trim)
-    const accent = new THREE.MeshStandardMaterial({
-      color: '#ffffff',
-      roughness: 0.55,
-      metalness: 0.14,
-      flatShading: false,
-    })
-    // Matte dark gunmetal rifle/SMG
+    // Brushed satin gunmetal rifle/SMG
     const weapon = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       vertexColors: true,
-      roughness: 0.48,
-      metalness: 0.52,
+      emissive: '#2c323a',
+      emissiveIntensity: 0.25,
+      roughness: 0.46,
+      metalness: 0.38,
       flatShading: false,
     })
     const muzzle = new THREE.MeshBasicMaterial({

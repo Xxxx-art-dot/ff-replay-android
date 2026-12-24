@@ -50,7 +50,7 @@ export function App() {
   const [playing, setPlaying] = useState(true)
   const [speed, setSpeed] = useState<number>(1)
   const [cameraMode, setCameraMode] = useState<CameraMode>('spectate')
-  const [buildingMode, setBuildingMode] = useState<BuildingMode>('xray')
+  const [buildingMode, setBuildingMode] = useState<BuildingMode>('solid')
   const [layers, setLayers] = useState<LayerToggles>(DEFAULT_LAYERS)
   const [spectatedId, setSpectatedId] = useState<number | null>(null)
   const [hudHidden, setHudHidden] = useState(false)

@@ -23,7 +23,7 @@ export function extractTeamId(playerId: number): number {
 export function worldToScene(pos: Vec3, bounds: WorldBounds): [number, number, number] {
   const sx = (pos.x - bounds.centerX) * bounds.scaleXZ
   const sz = (pos.z - bounds.centerZ) * bounds.scaleXZ
-  const sy = Math.max(0.25, (pos.y - bounds.baseY) * bounds.scaleY)
+  const sy = (pos.y - bounds.baseY) * bounds.scaleY
   return [sx, sy, sz]
 }
 
