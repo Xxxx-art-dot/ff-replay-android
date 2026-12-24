@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">FF Replay 3D</string>
+    <string name="title_activity_main">FF Replay 3D</string>
+    <string name="package_name">com.ffreplay.offline3d</string>
+    <string name="custom_url_scheme">com.ffreplay.offline3d</string>
+</resources>

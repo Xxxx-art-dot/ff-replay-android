@@ -1,0 +1,16 @@
+{
+  "appId": "com.ffreplay.offline3d",
+  "appName": "FF Replay 3D",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#06090f"
+  },
+  "plugins": {
+    "StatusBar": {
+      "overlaysWebView": true,
+      "style": "DARK",
+      "backgroundColor": "#00000000"
+    }
+  }
+}

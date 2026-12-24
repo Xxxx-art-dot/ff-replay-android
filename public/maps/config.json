@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "url": "./maps/solarus.png",
+  "minX": -710,
+  "maxX": 770,
+  "minZ": -710,
+  "maxZ": 770,
+  "opacity": 0.76,
+  "rotation": 0
+}

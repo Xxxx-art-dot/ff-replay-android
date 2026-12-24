@@ -1,0 +1,86 @@
+[
+  {
+    "name": "The Hub",
+    "cx": -562.0,
+    "cz": 141.0,
+    "tier": "major"
+  },
+  {
+    "name": "Waterfall",
+    "cx": -303.0,
+    "cz": 400.0,
+    "tier": "major"
+  },
+  {
+    "name": "Riders Club",
+    "cx": -118.0,
+    "cz": 577.6,
+    "tier": "major"
+  },
+  {
+    "name": "Windmill",
+    "cx": 459.2,
+    "cz": 496.2,
+    "tier": "major"
+  },
+  {
+    "name": "Archway",
+    "cx": -177.2,
+    "cz": 141.0,
+    "tier": "major"
+  },
+  {
+    "name": "Funfair",
+    "cx": 118.8,
+    "cz": 252.0,
+    "tier": "major"
+  },
+  {
+    "name": "Delta Isle",
+    "cx": 511.0,
+    "cz": 141.0,
+    "tier": "major"
+  },
+  {
+    "name": "Bloomtown",
+    "cx": -81.0,
+    "cz": -229.0,
+    "tier": "major"
+  },
+  {
+    "name": "TV Tower",
+    "cx": 141.0,
+    "cz": -118.0,
+    "tier": "major"
+  },
+  {
+    "name": "Studio",
+    "cx": -414.0,
+    "cz": -414.0,
+    "tier": "major"
+  },
+  {
+    "name": "Eco Drain",
+    "cx": 67.0,
+    "cz": -525.0,
+    "tier": "major"
+  },
+  {
+    "name": "Casa Vista",
+    "cx": 326.0,
+    "cz": -266.0,
+    "tier": "major"
+  },
+  {
+    "name": "Aquarium",
+    "cx": 651.6,
+    "cz": -206.8,
+    "tier": "major"
+  },
+  {
+    "name": "Bayside",
+    "cx": 548.0,
+    "cz": -525.0,
+    "tier": "major"
+  }
+]

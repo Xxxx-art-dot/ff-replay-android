@@ -1,0 +1,24 @@
+[
+  {
+    "mapId": 29,
+    "key": "solarus",
+    "name": "Solara",
+    "textureUrl": "./maps/solarus.png",
+    "configUrl": "./maps/config.json",
+    "poisUrl": "./maps/solarus_pois.json",
+    "buildingsUrl": null,
+    "realBuildingsUrl": "./maps/solara_real_buildings.glb",
+    "realHeightmapUrl": "./maps/solara_real_heightmap.json",
+    "verified": true,
+    "defaultConfig": {
+      "enabled": true,
+      "url": "./maps/solarus.png",
+      "minX": -710,
+      "maxX": 770,
+      "minZ": -710,
+      "maxZ": 770,
+      "opacity": 0.76,
+      "rotation": 0
+    }
+  }
+]
