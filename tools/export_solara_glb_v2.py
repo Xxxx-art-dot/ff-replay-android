@@ -309,7 +309,7 @@ def extract_mesh_data(mesh_obj: Any) -> dict[str, Any] | None:
             stride = 3
         elif getattr(mh, "m_VertexCount", 0) > 0:
             stride = len(v_arr) // mh.m_VertexCount
-        pos = v_arr.reshape(-1, stride)[:, :3].copy()
+        pos = (v_arr[:, :3] if v_arr.ndim >= 2 and v_arr.shape[1] >= 3 else v_arr.reshape(-1, stride if stride >= 3 else 3)[:, :3]).copy()
         vcount = pos.shape[0]
         if vcount < 3:
             return None
@@ -318,7 +318,7 @@ def extract_mesh_data(mesh_obj: Any) -> dict[str, Any] | None:
         norms_raw = getattr(mh, "m_Normals", None)
         if norms_raw and len(norms_raw) >= vcount * 3:
             n_stride = len(norms_raw) // vcount
-            norms = np.asarray(norms_raw, dtype=np.float32).reshape(vcount, n_stride)[:, :3].copy()
+            norms = np.asarray(norms_raw, dtype=np.float32).reshape(vcount, -1)[:, :3].copy()
         else:
             norms = None
 
@@ -326,7 +326,7 @@ def extract_mesh_data(mesh_obj: Any) -> dict[str, Any] | None:
         uv_raw = getattr(mh, "m_UV0", None)
         if uv_raw and len(uv_raw) >= vcount * 2:
             u_stride = len(uv_raw) // vcount
-            uvs = np.asarray(uv_raw, dtype=np.float32).reshape(vcount, u_stride)[:, :2].copy()
+            uvs = np.asarray(uv_raw, dtype=np.float32).reshape(vcount, -1)[:, :2].copy()
         else:
             uvs = np.zeros((vcount, 2), dtype=np.float32)
 
@@ -1377,6 +1377,13 @@ def build_solara_glb_v2(
     print(f"      Triangles    : {out_tris:,} tris")
     print("      Coordinate   : UNITY_DIRECT (exact alignment with Solara heightmap & .bin coords)")
 
+
+# UnityPy path_id compat
+from UnityPy.classes import MeshRenderer as _UPyMR
+for _c in reversed(_UPyMR.__mro__):
+    if _c is not object and not hasattr(_c, "path_id"):
+        _c.path_id = property(lambda self: getattr(getattr(self, "object_reader", None), "path_id", getattr(self, "m_PathID", 0)))
+        break
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export textured Solara GLB V2 from UnityFS bundles")
