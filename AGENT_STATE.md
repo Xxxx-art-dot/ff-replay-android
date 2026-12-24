@@ -17,7 +17,7 @@ ff-replay-android/
 │   ├── demo-replay.json           # Bundled Solara tournament JSON (436 KB)
 │   ├── demo-trajectories.json     # Bundled 60P 2Hz + full combat telemetry (2.40 MB)
 │   └── maps/
-│       ├── solara_real_buildings.glb  # Real UnityFS Solara low-poly buildings/roofs/bridges (3.8 MB, 121k tris)
+│       ├── solara_real_buildings.glb  # Textured UnityFS Solara V2: 687 buildings + 133 bridges + 108 trees + rocks/props (15.60 MB, 247.9k tris, 41 textures, 66 draw calls)
 │       ├── solara_real_heightmap.json # Real 128x128 Unity terrain elevation grid (108 KB)
 │       ├── solarus.png                # 1536x1536 aligned Solara top-down texture
 │       ├── solarus_pois.json          # 14 official Garena Solara POI landmarks
@@ -49,6 +49,6 @@ ff-replay-android/
 
 ## 3. Verified Parity & Build Commands
 - **Parity check** (`18/18 PASS`): `npm run parity` (`60` players, `14,135` posPackets, `65,227` emittedSamples, `12` zones, `150` HS hits / `41` HS knocks / `28` HS kills, `862` gloo walls, `3,132` shots, `604` heals, `104` throwables, `7` airdrops, `2,210` reloads, `5` revives, `96` mines/hazards, `21` barrel+vehicle explosions, `38` weapons).
-- **Solara Textured GLB V2 (run on VPS)**: `/tmp/unity-venv/bin/python tools/export_solara_glb_v2.py --bundles /tmp/ff-solara-bundles/gameassetbundles --out /opt/ff-replay-android/public/maps/solara_real_buildings.glb`
+- **Solara Textured GLB V2 (run on VPS)**: `/tmp/unity-venv/bin/python tools/export_solara_glb_v2.py --bundles /tmp/ff-solara-bundles/gameassetbundles --out /opt/ff-replay-android/public/maps/solara_real_buildings.glb  # Textured UnityFS Solara V2: 687 buildings + 133 bridges + 108 trees + rocks/props (15.60 MB, 247.9k tris, 41 textures, 66 draw calls)
 - **Web + Capacitor sync**: `npm run build && npx cap sync android` (do NOT run `./gradlew` on VPS).
 - **APK Compilation**: GitHub Actions `.github/workflows/build-apk.yml` uploads `FF-Replay-3D-offline.apk`.
